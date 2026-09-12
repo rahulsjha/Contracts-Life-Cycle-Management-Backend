@@ -32,8 +32,7 @@
 | **[Frontend](https://github.com/vk93102/Contracts-Life-Cycle-Management-Frontend)** | Contract editor, PDF viewer, approval UI | Next.js 16 / React 19 |
 
 ### 🎬 Resources
-
-[📹 **Live Demo Video (Loom)**](https://www.loom.com/share/694dee3f381545b2a17f2dc1831c5bd0) · [📖 **API Reference**](docs/BACKEND_API_DOCUMENTATION.md) · [🔬 **Feature Index**](docs/FEATURES_INDEX.md) · [🐳 **Docker Setup**](#docker-local-development)
+· [📖 **API Reference**](docs/BACKEND_API_DOCUMENTATION.md) · [🔬 **Feature Index**](docs/FEATURES_INDEX.md) · [🐳 **Docker Setup**](#docker-local-development)
 
 </div>
 
