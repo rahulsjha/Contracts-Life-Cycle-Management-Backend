@@ -593,6 +593,21 @@ if CACHE_BACKEND == 'redis' and REDIS_URL:
             'TIMEOUT': int(os.getenv('CACHE_DEFAULT_TIMEOUT', '300')),
         }
     }
+elif CACHE_BACKEND == 'filebased':
+    # Shared across gunicorn worker processes within one container.
+    #
+    # LocMemCache below is per-process, so with `--workers 4` a value cached by
+    # one worker is invisible to the other three and most requests still pay
+    # full price. On Cloud Run the default location is a tmpfs (RAM-backed), so
+    # this is a shared in-memory cache rather than real disk I/O.
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.filebased.FileBasedCache',
+            'LOCATION': os.getenv('CACHE_FILE_DIR', '/tmp/clm-cache'),
+            'TIMEOUT': int(os.getenv('CACHE_DEFAULT_TIMEOUT', '300')),
+            'OPTIONS': {'MAX_ENTRIES': int(os.getenv('CACHE_MAX_ENTRIES', '1000'))},
+        }
+    }
 else:
     CACHES = {
         'default': {

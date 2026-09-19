@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import os
+
+from django.core.cache import cache
 from django.db.models import Q
 from django.db.models import Count, Sum, Avg, F, ExpressionWrapper, DurationField
 from django.db.models.functions import TruncDay, TruncMonth
@@ -47,6 +50,107 @@ def _current_user_payload(user) -> dict:
     }
 
 
+ADMIN_CACHE_TTL = int(os.getenv('ADMIN_ANALYTICS_CACHE_TTL', '60'))
+
+
+def _cache_get(key: str):
+    """Read a memoised dashboard payload, tolerating any cache backend failure.
+
+    These aggregates issue dozens of COUNT queries against a database in another
+    region (~300ms per round trip), so recomputing them on every page load costs
+    seconds. A short TTL keeps a dashboard fresh enough while making repeat loads
+    effectively free.
+    """
+    try:
+        return cache.get(key)
+    except Exception:
+        return None
+
+
+def _cache_put(key: str, value, ttl: int = None) -> None:
+    """Store a dashboard payload. Never let a cache failure break the response."""
+    try:
+        cache.set(key, value, ADMIN_CACHE_TTL if ttl is None else ttl)
+    except Exception:
+        pass
+
+
+def _scope_key(request, tenant_id, name: str) -> str:
+    """Cache key that never lets one tenant read another tenant's numbers."""
+    scope = 'all' if _wants_all_tenants(request) else str(tenant_id)
+    return f'admin:{name}:{scope}'
+
+
+def _cached_response(request, tenant_id, name: str, payload):
+    """Store a freshly computed dashboard payload, then return it."""
+    _cache_put(_scope_key(request, tenant_id, name), payload)
+    return Response(payload, status=status.HTTP_200_OK)
+
+
+def _is_superadmin(request) -> bool:
+    """Whether the caller is a superadmin, resolved from the database.
+
+    The JWT carries is_superadmin as issued at login, which goes stale in both
+    directions: a promoted user keeps seeing a non-admin view until they log in
+    again, and a demoted user keeps cross-tenant access until their token
+    expires (24h). The database is therefore the authority here, cached briefly
+    to keep this off the hot path.
+
+    The token claim is only consulted if the lookup itself fails, so a database
+    blip degrades to the old behaviour rather than locking admins out.
+    """
+    user_id = getattr(request.user, 'user_id', None)
+    if not user_id:
+        return False
+
+    key = f'admin:issuper:{user_id}'
+    cached = _cache_get(key)
+    if cached is not None:
+        return bool(cached)
+
+    try:
+        value = User.objects.filter(pk=user_id, is_superuser=True).exists()
+    except Exception:
+        return bool(
+            getattr(request.user, 'is_superadmin', False)
+            or getattr(request.user, 'is_superuser', False)
+        )
+    _cache_put(key, value, 300)
+    return value
+
+
+def _wants_all_tenants(request) -> bool:
+    """Whether this request should aggregate across every tenant.
+
+    Superadmins default to the cross-tenant view: because each user gets their
+    own tenant_id, a superadmin's own tenant nearly always holds a single user
+    and no templates, which renders as an empty dashboard. An explicit
+    all_tenants=0 still scopes back to their own tenant.
+    """
+    if not _is_superadmin(request):
+        return False
+    raw = (request.query_params.get('all_tenants') or '').strip().lower()
+    if raw in {'0', 'false', 'no', 'off'}:
+        return False
+    return True
+
+
+def _tenant_filters(request, tenant_id, field: str = 'tenant_id') -> dict:
+    """Filter kwargs scoping a queryset to the caller's tenant.
+
+    Superadmins may pass ?all_tenants=1 to aggregate across every tenant, which
+    matches the behaviour AdminUsersView/Promote/Demote already offer. For any
+    other caller the own-tenant filter is always enforced, so this cannot widen
+    access for a non-superadmin.
+
+    `field` names the lookup path so related models can scope through their
+    contract (e.g. 'contract__tenant_id').
+    """
+    if _wants_all_tenants(request):
+        return {}
+    return {field: tenant_id}
+
+
 class AdminMeView(APIView):
     """GET /api/v1/admin/me/ - admin session info"""
 
@@ -69,11 +173,8 @@ class AdminUsersView(APIView):
         if not tenant_id:
             return Response({'error': 'tenant_id missing from token; please re-login'}, status=status.HTTP_400_BAD_REQUEST)
 
-        is_superadmin = bool(
-            getattr(request.user, 'is_superadmin', False)
-            or getattr(request.user, 'is_superuser', False)
-        )
-        all_tenants = (request.query_params.get('all_tenants') or '').strip() in {'1', 'true', 'yes'}
+        is_superadmin = _is_superadmin(request)
+        all_tenants = _wants_all_tenants(request)
 
         q = (request.query_params.get('q') or '').strip()
         qs = User.objects.all().order_by('email') if (is_superadmin and all_tenants) else User.objects.filter(tenant_id=tenant_id).order_by('email')
@@ -118,11 +219,8 @@ class AdminPromoteUserView(APIView):
         if not user_id and not email:
             return Response({'error': 'Provide user_id or email'}, status=status.HTTP_400_BAD_REQUEST)
 
-        is_superadmin = bool(
-            getattr(request.user, 'is_superadmin', False)
-            or getattr(request.user, 'is_superuser', False)
-        )
-        all_tenants = (request.query_params.get('all_tenants') or '').strip() in {'1', 'true', 'yes'}
+        is_superadmin = _is_superadmin(request)
+        all_tenants = _wants_all_tenants(request)
 
         qs = User.objects.all() if (is_superadmin and all_tenants) else User.objects.filter(tenant_id=tenant_id)
         if user_id:
@@ -167,11 +265,8 @@ class AdminDemoteUserView(APIView):
         if not user_id and not email:
             return Response({'error': 'Provide user_id or email'}, status=status.HTTP_400_BAD_REQUEST)
 
-        is_superadmin = bool(
-            getattr(request.user, 'is_superadmin', False)
-            or getattr(request.user, 'is_superuser', False)
-        )
-        all_tenants = (request.query_params.get('all_tenants') or '').strip() in {'1', 'true', 'yes'}
+        is_superadmin = _is_superadmin(request)
+        all_tenants = _wants_all_tenants(request)
 
         qs = User.objects.all() if (is_superadmin and all_tenants) else User.objects.filter(tenant_id=tenant_id)
         if user_id:
@@ -214,17 +309,27 @@ class AdminAnalyticsView(APIView):
         if not tenant_id:
             return Response({'error': 'tenant_id missing from token; please re-login'}, status=status.HTTP_400_BAD_REQUEST)
 
+        cache_key = _scope_key(request, tenant_id, 'analytics')
+        cached = _cache_get(cache_key)
+        if cached is not None:
+            return Response(cached, status=status.HTTP_200_OK)
+
+        scope = _tenant_filters(request, tenant_id)
+        scope_contract = _tenant_filters(request, tenant_id, 'contract__tenant_id')
+        scope_esign = _tenant_filters(request, tenant_id, 'esignature_contract__contract__tenant_id')
+        scope_firma = _tenant_filters(request, tenant_id, 'firma_signature_contract__contract__tenant_id')
+
         now = timezone.now()
         last_7d = now - timedelta(days=7)
         last_30d = now - timedelta(days=30)
 
-        users_qs = User.objects.filter(tenant_id=tenant_id)
-        templates_qs = ContractTemplate.objects.filter(tenant_id=tenant_id)
-        clauses_qs = Clause.objects.filter(tenant_id=tenant_id)
-        contracts_qs = Contract.objects.filter(tenant_id=tenant_id)
-        approvals_qs = ApprovalModel.objects.filter(tenant_id=tenant_id)
-        firma_sc_qs = FirmaSignatureContract.objects.filter(contract__tenant_id=tenant_id)
-        firma_signers_qs = FirmaSigner.objects.filter(firma_signature_contract__contract__tenant_id=tenant_id)
+        users_qs = User.objects.filter(**scope)
+        templates_qs = ContractTemplate.objects.filter(**scope)
+        clauses_qs = Clause.objects.filter(**scope)
+        contracts_qs = Contract.objects.filter(**scope)
+        approvals_qs = ApprovalModel.objects.filter(**scope)
+        firma_sc_qs = FirmaSignatureContract.objects.filter(**scope_contract)
+        firma_signers_qs = FirmaSigner.objects.filter(**scope_firma)
 
         def by_status(qs, field: str = 'status'):
             rows = qs.values(field).annotate(count=Count('id')).order_by()
@@ -286,8 +391,8 @@ class AdminAnalyticsView(APIView):
         firma_completed_by_month = month_bucket_map(firma_sc_qs, 'completed_at', trend_start)
 
         # AI usage trends (monthly) - based on first-class models
-        ai_reviews_by_month = month_bucket_map(ReviewContract.objects.filter(tenant_id=tenant_id), 'created_at', trend_start)
-        ai_generations_by_month = month_bucket_map(DraftGenerationTask.objects.filter(tenant_id=tenant_id), 'created_at', trend_start)
+        ai_reviews_by_month = month_bucket_map(ReviewContract.objects.filter(**scope), 'created_at', trend_start)
+        ai_generations_by_month = month_bucket_map(DraftGenerationTask.objects.filter(**scope), 'created_at', trend_start)
 
         trends = []
         for d in month_starts:
@@ -343,7 +448,7 @@ class AdminAnalyticsView(APIView):
         templates_by_day = day_bucket_map(templates_qs, 'created_at', day_trend_start)
         firma_sent_by_day = day_bucket_map(firma_sc_qs, 'sent_at', day_trend_start)
         firma_completed_by_day = day_bucket_map(firma_sc_qs, 'completed_at', day_trend_start)
-        audit_by_day = day_bucket_map(AuditLogModel.objects.filter(tenant_id=tenant_id), 'created_at', day_trend_start)
+        audit_by_day = day_bucket_map(AuditLogModel.objects.filter(**scope), 'created_at', day_trend_start)
 
         trends_7d = []
         for d in day_starts:
@@ -397,6 +502,39 @@ class AdminAnalyticsView(APIView):
         avg_duration = firma_completion_time.get('avg_duration')
         avg_completion_seconds = int(avg_duration.total_seconds()) if avg_duration else None
 
+        # One round trip per model instead of one per number. Each COUNT below
+        # used to be its own query against a cross-region database, which is the
+        # bulk of why this endpoint took ~15s.
+        user_stats = users_qs.aggregate(
+            total=Count('user_id'),
+            active=Count('user_id', filter=Q(is_active=True)),
+            admins=Count('user_id', filter=Q(is_staff=True) | Q(is_superuser=True)),
+            superadmins=Count('user_id', filter=Q(is_superuser=True)),
+            joined_last_7d=Count('user_id', filter=Q(date_joined__gte=last_7d)),
+            joined_last_30d=Count('user_id', filter=Q(date_joined__gte=last_30d)),
+        )
+        template_stats = templates_qs.aggregate(
+            total=Count('id'),
+            created_last_7d=Count('id', filter=Q(created_at__gte=last_7d)),
+            created_last_30d=Count('id', filter=Q(created_at__gte=last_30d)),
+        )
+        clause_stats = clauses_qs.aggregate(
+            total=Count('id'),
+            created_last_7d=Count('id', filter=Q(created_at__gte=last_7d)),
+            created_last_30d=Count('id', filter=Q(created_at__gte=last_30d)),
+        )
+        contract_stats = contracts_qs.aggregate(
+            total=Count('id'),
+            created_last_7d=Count('id', filter=Q(created_at__gte=last_7d)),
+            created_last_30d=Count('id', filter=Q(created_at__gte=last_30d)),
+        )
+        approval_stats = approvals_qs.aggregate(
+            total=Count('id'),
+            pending=Count('id', filter=Q(status='pending')),
+            created_last_7d=Count('id', filter=Q(created_at__gte=last_7d)),
+            created_last_30d=Count('id', filter=Q(created_at__gte=last_30d)),
+        )
+
         payload = {
             'tenant_id': str(tenant_id),
             'generated_at': now,
@@ -404,38 +542,39 @@ class AdminAnalyticsView(APIView):
             'trends_last_12_months': trends_12,
             'trends_last_7_days': trends_7d,
             'users': {
-                'total': users_qs.count(),
-                'active': users_qs.filter(is_active=True).count(),
-                'admins': users_qs.filter(is_staff=True).count() + users_qs.filter(is_superuser=True).exclude(is_staff=True).count(),
-                'superadmins': users_qs.filter(is_superuser=True).count(),
-                'joined_last_7d': users_qs.filter(date_joined__gte=last_7d).count(),
-                'joined_last_30d': users_qs.filter(date_joined__gte=last_30d).count(),
+                'total': user_stats['total'],
+                'active': user_stats['active'],
+                # staff OR superuser - the same set the two original counts summed to
+                'admins': user_stats['admins'],
+                'superadmins': user_stats['superadmins'],
+                'joined_last_7d': user_stats['joined_last_7d'],
+                'joined_last_30d': user_stats['joined_last_30d'],
             },
             'templates': {
-                'total': templates_qs.count(),
+                'total': template_stats['total'],
                 'by_status': by_status(templates_qs, 'status'),
-                'created_last_7d': templates_qs.filter(created_at__gte=last_7d).count(),
-                'created_last_30d': templates_qs.filter(created_at__gte=last_30d).count(),
+                'created_last_7d': template_stats['created_last_7d'],
+                'created_last_30d': template_stats['created_last_30d'],
                 'top_templates': top_templates,
             },
             'ai': {
-                'reviews_total': ReviewContract.objects.filter(tenant_id=tenant_id).count(),
-                'generations_total': DraftGenerationTask.objects.filter(tenant_id=tenant_id).count(),
-                'events_total': CalendarEvent.objects.filter(tenant_id=tenant_id).count(),
+                'reviews_total': ReviewContract.objects.filter(**scope).count(),
+                'generations_total': DraftGenerationTask.objects.filter(**scope).count(),
+                'events_total': CalendarEvent.objects.filter(**scope).count(),
                 'reviews_last_6_months': ai_reviews_trend_6m,
                 'generations_last_6_months': ai_generations_trend_6m,
             },
             'clauses': {
-                'total': clauses_qs.count(),
+                'total': clause_stats['total'],
                 'by_status': by_status(clauses_qs, 'status'),
-                'created_last_7d': clauses_qs.filter(created_at__gte=last_7d).count(),
-                'created_last_30d': clauses_qs.filter(created_at__gte=last_30d).count(),
+                'created_last_7d': clause_stats['created_last_7d'],
+                'created_last_30d': clause_stats['created_last_30d'],
             },
             'contracts': {
-                'total': contracts_qs.count(),
+                'total': contract_stats['total'],
                 'by_status': by_status(contracts_qs, 'status'),
-                'created_last_7d': contracts_qs.filter(created_at__gte=last_7d).count(),
-                'created_last_30d': contracts_qs.filter(created_at__gte=last_30d).count(),
+                'created_last_7d': contract_stats['created_last_7d'],
+                'created_last_30d': contract_stats['created_last_30d'],
                 'expiring_next_7d': expiring_7d,
                 'expiring_next_30d': expiring_30d,
                 'total_value': str(total_value) if total_value is not None else None,
@@ -443,11 +582,11 @@ class AdminAnalyticsView(APIView):
                 'by_contract_type': contracts_by_type,
             },
             'approvals': {
-                'total': approvals_qs.count(),
+                'total': approval_stats['total'],
                 'by_status': by_status(approvals_qs, 'status'),
-                'pending': approvals_qs.filter(status='pending').count(),
-                'created_last_7d': approvals_qs.filter(created_at__gte=last_7d).count(),
-                'created_last_30d': approvals_qs.filter(created_at__gte=last_30d).count(),
+                'pending': approval_stats['pending'],
+                'created_last_7d': approval_stats['created_last_7d'],
+                'created_last_30d': approval_stats['created_last_30d'],
             },
             'signing_requests': {
                 'firma': {
@@ -462,13 +601,14 @@ class AdminAnalyticsView(APIView):
                 }
             },
             'activity_summary': {
-                'audit_logs_last_7d': AuditLogModel.objects.filter(tenant_id=tenant_id, created_at__gte=last_7d).count(),
-                'workflow_logs_last_7d': WorkflowLog.objects.filter(contract__tenant_id=tenant_id, timestamp__gte=last_7d).count(),
-                'signnow_events_last_7d': SigningAuditLog.objects.filter(esignature_contract__contract__tenant_id=tenant_id, created_at__gte=last_7d).count(),
-                'firma_events_last_7d': FirmaSigningAuditLog.objects.filter(firma_signature_contract__contract__tenant_id=tenant_id, created_at__gte=last_7d).count(),
+                'audit_logs_last_7d': AuditLogModel.objects.filter(**scope, created_at__gte=last_7d).count(),
+                'workflow_logs_last_7d': WorkflowLog.objects.filter(**scope_contract, timestamp__gte=last_7d).count(),
+                'signnow_events_last_7d': SigningAuditLog.objects.filter(**scope_esign, created_at__gte=last_7d).count(),
+                'firma_events_last_7d': FirmaSigningAuditLog.objects.filter(**scope_firma, created_at__gte=last_7d).count(),
             },
         }
 
+        _cache_put(cache_key, payload)
         return Response(payload, status=status.HTTP_200_OK)
 
 
@@ -482,13 +622,20 @@ class AdminFeatureUsageView(APIView):
         if not tenant_id:
             return Response({'error': 'tenant_id missing from token; please re-login'}, status=status.HTTP_400_BAD_REQUEST)
 
+        cache_key = _scope_key(request, tenant_id, 'feature-usage')
+        cached = _cache_get(cache_key)
+        if cached is not None:
+            return Response(cached, status=status.HTTP_200_OK)
+
+        scope = _tenant_filters(request, tenant_id)
+
         now = timezone.now()
         last_6_months = now - timedelta(days=180)
 
         # Feature usage by entity type over time
         feature_data = (
             AuditLogModel.objects.filter(
-                tenant_id=tenant_id,
+                **scope,
                 created_at__gte=last_6_months
             )
             .annotate(month=TruncMonth('created_at'))
@@ -510,7 +657,7 @@ class AdminFeatureUsageView(APIView):
         # Top features by total usage
         top_features_data = (
             AuditLogModel.objects.filter(
-                tenant_id=tenant_id,
+                **scope,
                 created_at__gte=last_6_months
             )
             .values('entity_type')
@@ -531,7 +678,7 @@ class AdminFeatureUsageView(APIView):
         # User feature preferences (top users by feature usage)
         user_feature_data = (
             AuditLogModel.objects.filter(
-                tenant_id=tenant_id,
+                **scope,
                 created_at__gte=last_6_months
             )
             .values('user_id', 'entity_type')
@@ -541,24 +688,24 @@ class AdminFeatureUsageView(APIView):
 
         users_with_activity = (
             AuditLogModel.objects.filter(
-                tenant_id=tenant_id,
+                **scope,
                 created_at__gte=last_6_months
             )
             .values('user_id')
             .distinct()
             .count()
         )
-        total_active_users = User.objects.filter(tenant_id=tenant_id, is_active=True).count()
+        total_active_users = User.objects.filter(**scope, is_active=True).count()
         adoption_rate = round((users_with_activity / total_active_users * 100) if total_active_users > 0 else 0, 2)
 
-        return Response({
+        return _cached_response(request, tenant_id, 'feature-usage', {
             'month_features': month_features,
             'top_features': top_features,
             'user_feature_usage': list(user_feature_data),
             'users_with_activity': users_with_activity,
             'total_active_users': total_active_users,
             'adoption_rate': adoption_rate,
-        }, status=status.HTTP_200_OK)
+        })
 
 
 class AdminUserRegistrationView(APIView):
@@ -571,13 +718,20 @@ class AdminUserRegistrationView(APIView):
         if not tenant_id:
             return Response({'error': 'tenant_id missing from token; please re-login'}, status=status.HTTP_400_BAD_REQUEST)
 
+        cache_key = _scope_key(request, tenant_id, 'user-registration')
+        cached = _cache_get(cache_key)
+        if cached is not None:
+            return Response(cached, status=status.HTTP_200_OK)
+
+        scope = _tenant_filters(request, tenant_id)
+
         now = timezone.now()
         last_6_months = now - timedelta(days=180)
 
         # User registration by month
         users_by_month = (
             User.objects.filter(
-                tenant_id=tenant_id,
+                **scope,
                 date_joined__gte=last_6_months
             )
             .annotate(month=TruncMonth('date_joined'))
@@ -597,20 +751,20 @@ class AdminUserRegistrationView(APIView):
                 })
 
         # Additional stats
-        total_registered = User.objects.filter(tenant_id=tenant_id).count()
-        total_active = User.objects.filter(tenant_id=tenant_id, is_active=True).count()
+        total_registered = User.objects.filter(**scope).count()
+        total_active = User.objects.filter(**scope, is_active=True).count()
         registered_last_30d = User.objects.filter(
-            tenant_id=tenant_id,
+            **scope,
             date_joined__gte=now - timedelta(days=30)
         ).count()
 
-        return Response({
+        return _cached_response(request, tenant_id, 'user-registration', {
             'registration_data': registration_data,
             'total_registered': total_registered,
             'total_active': total_active,
             'registered_last_30d': registered_last_30d,
             'active_percentage': round((total_active / total_registered * 100) if total_registered > 0 else 0, 2)
-        }, status=status.HTTP_200_OK)
+        })
 
 
 class AdminUserFeatureUsageView(APIView):
@@ -623,13 +777,20 @@ class AdminUserFeatureUsageView(APIView):
         if not tenant_id:
             return Response({'error': 'tenant_id missing from token; please re-login'}, status=status.HTTP_400_BAD_REQUEST)
 
+        cache_key = _scope_key(request, tenant_id, 'user-feature-usage')
+        cached = _cache_get(cache_key)
+        if cached is not None:
+            return Response(cached, status=status.HTTP_200_OK)
+
+        scope = _tenant_filters(request, tenant_id)
+
         now = timezone.now()
         last_6_months = now - timedelta(days=180)
 
         # Get all users and their feature usage
         users_with_activity = (
             AuditLogModel.objects.filter(
-                tenant_id=tenant_id,
+                **scope,
                 created_at__gte=last_6_months
             )
             .values('user_id')
@@ -649,7 +810,7 @@ class AdminUserFeatureUsageView(APIView):
                 # Get feature breakdown for this user
                 user_features = (
                     AuditLogModel.objects.filter(
-                        tenant_id=tenant_id,
+                        **scope,
                         user_id=user_id,
                         created_at__gte=last_6_months
                     )
@@ -669,7 +830,7 @@ class AdminUserFeatureUsageView(APIView):
         # Feature usage distribution across all users
         all_user_features = (
             AuditLogModel.objects.filter(
-                tenant_id=tenant_id,
+                **scope,
                 created_at__gte=last_6_months
             )
             .values('entity_type')
@@ -677,7 +838,7 @@ class AdminUserFeatureUsageView(APIView):
             .order_by('-count')
         )
 
-        total_active = User.objects.filter(tenant_id=tenant_id, is_active=True).count()
+        total_active = User.objects.filter(**scope, is_active=True).count()
 
         feature_distribution = [
             {
@@ -689,12 +850,12 @@ class AdminUserFeatureUsageView(APIView):
             for item in all_user_features
         ]
 
-        return Response({
+        return _cached_response(request, tenant_id, 'user-feature-usage', {
             'top_users': users_list,
             'feature_distribution': feature_distribution,
             'total_users': total_active,
             'period': '6_months'
-        }, status=status.HTTP_200_OK)
+        })
 
 
 class AdminActivityView(APIView):
@@ -707,6 +868,16 @@ class AdminActivityView(APIView):
         if not tenant_id:
             return Response({'error': 'tenant_id missing from token; please re-login'}, status=status.HTTP_400_BAD_REQUEST)
 
+        cache_key = _scope_key(request, tenant_id, 'activity')
+        cached = _cache_get(cache_key)
+        if cached is not None:
+            return Response(cached, status=status.HTTP_200_OK)
+
+        scope = _tenant_filters(request, tenant_id)
+        scope_contract = _tenant_filters(request, tenant_id, 'contract__tenant_id')
+        scope_esign = _tenant_filters(request, tenant_id, 'esignature_contract__contract__tenant_id')
+        scope_firma = _tenant_filters(request, tenant_id, 'firma_signature_contract__contract__tenant_id')
+
         try:
             limit = int(request.query_params.get('limit', '50'))
         except ValueError:
@@ -714,21 +885,21 @@ class AdminActivityView(APIView):
         limit = max(1, min(limit, 200))
 
         audit_rows = list(
-            AuditLogModel.objects.filter(tenant_id=tenant_id)
+            AuditLogModel.objects.filter(**scope)
             .order_by('-created_at')[:limit]
         )
         workflow_rows = list(
-            WorkflowLog.objects.filter(contract__tenant_id=tenant_id)
+            WorkflowLog.objects.filter(**scope_contract)
             .select_related('contract')
             .order_by('-timestamp')[:limit]
         )
         signnow_rows = list(
-            SigningAuditLog.objects.filter(esignature_contract__contract__tenant_id=tenant_id)
+            SigningAuditLog.objects.filter(**scope_esign)
             .select_related('esignature_contract', 'esignature_contract__contract')
             .order_by('-created_at')[:limit]
         )
         firma_rows = list(
-            FirmaSigningAuditLog.objects.filter(firma_signature_contract__contract__tenant_id=tenant_id)
+            FirmaSigningAuditLog.objects.filter(**scope_firma)
             .select_related('firma_signature_contract', 'firma_signature_contract__contract')
             .order_by('-created_at')[:limit]
         )
@@ -785,4 +956,4 @@ class AdminActivityView(APIView):
         items.sort(key=lambda x: x.get('created_at') or timezone.now(), reverse=True)
         items = items[:limit]
 
-        return Response({'count': len(items), 'results': items}, status=status.HTTP_200_OK)
+        return _cached_response(request, tenant_id, 'activity', {'count': len(items), 'results': items})
