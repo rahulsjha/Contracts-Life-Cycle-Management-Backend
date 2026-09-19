@@ -3,6 +3,9 @@ from __future__ import annotations
 from datetime import datetime
 from datetime import timedelta
 
+import os
+
+from django.core.cache import cache
 from django.db.models import Count
 from django.db.models.functions import TruncDay
 from django.db.models import Q
@@ -19,8 +22,16 @@ from contracts.models import Contract, ContractTemplate, ESignatureContract, Fir
 from reviews.models import ReviewContract
 
 
+DASHBOARD_CACHE_TTL = int(os.getenv('DASHBOARD_CACHE_TTL', '60'))
+
+
 class DashboardInsightsView(APIView):
     permission_classes = [IsAuthenticated]
+
+    @staticmethod
+    def _cache_key(tenant_id, user_id) -> str:
+        """Per-user key: these counts are scoped by created_by as well as tenant."""
+        return f'dashboard:insights:{tenant_id}:{user_id}'
 
     @staticmethod
     def _safe_count(queryset) -> int:
@@ -43,6 +54,14 @@ class DashboardInsightsView(APIView):
 
         if not tenant_id or not user_id:
             return Response({'success': False, 'error': 'Invalid user context'}, status=400)
+
+        cache_key = self._cache_key(tenant_id, user_id)
+        try:
+            cached = cache.get(cache_key)
+        except Exception:
+            cached = None
+        if cached is not None:
+            return Response(cached)
 
         now = timezone.now()
         since_30d = now - timedelta(days=30)
@@ -301,7 +320,7 @@ class DashboardInsightsView(APIView):
             for r in signnow_status_rows
         ]
 
-        return Response(
+        payload = (
             {
                 'success': True,
                 'window_days': 180,
@@ -330,3 +349,8 @@ class DashboardInsightsView(APIView):
                 'signnow_by_status_180d': signnow_by_status,
             }
         )
+        try:
+            cache.set(cache_key, payload, DASHBOARD_CACHE_TTL)
+        except Exception:
+            pass
+        return Response(payload)

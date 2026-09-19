@@ -2152,8 +2152,20 @@ Relevant clause library (optional):
         from django.db.models import Count, Q
         from datetime import timedelta
         from django.utils import timezone
+        from django.core.cache import cache
         
         tenant_id = request.user.tenant_id
+        
+        # Cached: this rollup is refetched on every dashboard load, and each
+        # query below costs a cross-region round trip.
+        cache_key = f'contracts:statistics:{tenant_id}'
+        try:
+            cached = cache.get(cache_key)
+        except Exception:
+            cached = None
+        if cached is not None:
+            return Response(cached)
+        
         queryset = Contract.objects.filter(tenant_id=tenant_id)
         
         # Get status counts
@@ -2166,30 +2178,40 @@ Relevant clause library (optional):
             executed=Count('id', filter=Q(status='executed'))
         )
         
-        # Get monthly trends for last 6 months
-        monthly_trends = []
+        # Monthly trends for the last 6 months. This loop used to run two COUNT
+        # queries per month (12 round trips); the same numbers now come from a
+        # single conditional aggregate.
+        month_windows = []
         for i in range(5, -1, -1):
             month_start = timezone.now().replace(day=1, hour=0, minute=0, second=0, microsecond=0) - timedelta(days=30 * i)
             month_end = (month_start + timedelta(days=32)).replace(day=1)
-            
-            month_contracts = queryset.filter(
-                created_at__gte=month_start,
-                created_at__lt=month_end
-            )
-            
-            approved_count = month_contracts.filter(status='approved').count()
-            rejected_count = month_contracts.filter(status='rejected').count()
-            
-            monthly_trends.append({
-                'month': month_start.strftime('%b'),
-                'approved': approved_count,
-                'rejected': rejected_count
-            })
+            month_windows.append((month_start, month_end))
         
-        return Response({
+        trend_expressions = {}
+        for idx, (month_start, month_end) in enumerate(month_windows):
+            in_month = Q(created_at__gte=month_start, created_at__lt=month_end)
+            trend_expressions[f'm{idx}_approved'] = Count('id', filter=in_month & Q(status='approved'))
+            trend_expressions[f'm{idx}_rejected'] = Count('id', filter=in_month & Q(status='rejected'))
+        trend_counts = queryset.aggregate(**trend_expressions)
+        
+        monthly_trends = [
+            {
+                'month': month_start.strftime('%b'),
+                'approved': trend_counts[f'm{idx}_approved'],
+                'rejected': trend_counts[f'm{idx}_rejected'],
+            }
+            for idx, (month_start, _) in enumerate(month_windows)
+        ]
+        
+        payload = {
             **stats,
             'monthly_trends': monthly_trends
-        })
+        }
+        try:
+            cache.set(cache_key, payload, 60)
+        except Exception:
+            pass
+        return Response(payload)
     
     @action(detail=False, methods=['get'], url_path='recent')
     def recent(self, request):
