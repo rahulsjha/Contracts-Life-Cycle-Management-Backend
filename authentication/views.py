@@ -512,13 +512,33 @@ class RegisterView(APIView):
 class CurrentUserView(APIView):
     """GET /api/auth/me/ - Get current user"""
     permission_classes = [IsAuthenticated]
-    
+
     @extend_schema(responses={200: UserContextSerializer})
     def get(self, request):
         try:
             user = _get_auth_user(request)
         except User.DoesNotExist:
-            return Response({'error': 'User not found'}, status=status.HTTP_404_NOT_FOUND)
+            # The token is already cryptographically verified by
+            # `StatelessJWTAuthentication` - reaching this line means the
+            # signature was good but no `clm_users` row exists for the subject.
+            #
+            # This project authenticates from JWT claims on purpose (see
+            # `authentication.jwt_auth`) so that every other endpoint keeps
+            # working when the user table is unavailable or incomplete.
+            # 404-ing here contradicted that: the client's boot-time profile
+            # refresh failed silently and it never picked up server-side
+            # changes. Echo the identity the verified token already carries
+            # instead; `_serialize_user_context` reads it via `getattr`
+            # defaults, so claim-less fields come back empty rather than
+            # invented. An invalid/unsigned token never gets this far - DRF
+            # rejects it with 401 before the view runs.
+            claims_user = getattr(request, 'user', None)
+            claim_user_id = str(getattr(claims_user, 'user_id', '') or '').strip()
+            if not getattr(claims_user, 'is_authenticated', False) or not claim_user_id:
+                # A token with no subject identifies nobody; there is no
+                # identity to echo back, so this stays a 404.
+                return Response({'error': 'User not found'}, status=status.HTTP_404_NOT_FOUND)
+            return Response(_serialize_user_context(claims_user, request=request), status=status.HTTP_200_OK)
 
         return Response(_serialize_user_context(user, request=request), status=status.HTTP_200_OK)
 

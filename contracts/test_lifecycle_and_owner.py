@@ -37,7 +37,8 @@ class ContractOwnerNameTests(TestCase):
     def setUp(self):
         self.tenant_id = uuid.uuid4()
         # is_staff so ContractViewSet._is_admin_like() short-circuits the
-        # `current_approvers__contains` JSON lookup, which SQLite cannot run.
+        # per-user ownership scope entirely and these tests stay about
+        # owner_name / lifecycle rather than visibility.
         self.user = User.objects.create_user(
             email='ada.lovelace@example.com',
             password='pass1234',
