@@ -55,17 +55,42 @@ class ReviewContractViewSet(viewsets.ModelViewSet):
     parser_classes = (MultiPartParser, FormParser)
 
     def get_queryset(self):
+        # Reviews are visible to the whole tenant: a review is a shared work item
+        # and its comment thread needs more than one participant. Tenancy is the
+        # only scope here, and it is still mandatory - a request whose JWT carries
+        # no tenant claim sees nothing at all (empty queryset, not "everything").
+        #
+        # Widening reads does NOT widen writes. Actions that mutate or destroy
+        # someone else's upload keep an explicit uploader check below; see
+        # `_require_owner`.
         tenant_id = getattr(self.request.user, 'tenant_id', None)
-        user_id = getattr(self.request.user, 'user_id', None)
         qs = ReviewContract.objects.none()
-        if tenant_id and user_id:
-            qs = ReviewContract.objects.filter(tenant_id=tenant_id, created_by=user_id)
+        if tenant_id:
+            qs = ReviewContract.objects.filter(tenant_id=tenant_id)
 
         q = (self.request.query_params.get('q') or '').strip()
         if q:
             from django.db.models import Q
             qs = qs.filter(Q(title__icontains=q) | Q(original_filename__icontains=q))
         return qs
+
+    def _is_owner(self, rc: ReviewContract) -> bool:
+        """True when the caller uploaded this review.
+
+        `user_id` arrives as a str from the JWT claims while `created_by` is a
+        UUID, so both sides are stringified before comparison.
+        """
+        user_id = getattr(self.request.user, 'user_id', None)
+        return bool(user_id) and str(rc.created_by) == str(user_id)
+
+    def _require_owner(self, rc: ReviewContract, verb: str):
+        """Return a 403 Response when the caller is not the uploader, else None."""
+        if self._is_owner(rc):
+            return None
+        return Response(
+            {'success': False, 'error': f'Only the uploader can {verb} this review.'},
+            status=status.HTTP_403_FORBIDDEN,
+        )
 
     def get_serializer_class(self):
         if self.action == 'retrieve':
@@ -98,6 +123,22 @@ class ReviewContractViewSet(viewsets.ModelViewSet):
         title = (meta_ser.validated_data.get('title') or '').strip()
         analyze = bool(meta_ser.validated_data.get('analyze', True))
 
+        # Optional link to the contract this review belongs to. Resolved before
+        # the file is uploaded to R2 so a bad reference cannot leave an orphan
+        # object behind. A contract outside the caller's tenant is rejected, not
+        # silently ignored.
+        linked_contract = None
+        contract_ref = meta_ser.validated_contract_ref()
+        if contract_ref:
+            from contracts.models import Contract
+
+            linked_contract = Contract.objects.filter(id=contract_ref, tenant_id=tenant_id).first()
+            if linked_contract is None:
+                return Response(
+                    {'success': False, 'error': 'Contract not found in this tenant.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
         # Read bytes once (upload + extraction)
         file_bytes = file_obj.read()
 
@@ -115,6 +156,7 @@ class ReviewContractViewSet(viewsets.ModelViewSet):
         rc = ReviewContract.objects.create(
             tenant_id=tenant_id,
             created_by=user_id,
+            contract=linked_contract,
             title=title or os.path.splitext(filename)[0],
             original_filename=filename,
             file_type=ext,
@@ -193,6 +235,11 @@ class ReviewContractViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'], url_path='analyze')
     def analyze(self, request, pk=None):
         rc = self.get_object()
+        # Re-analysis rewrites extracted_text/analysis and resets review_status
+        # to 'pending_review', discarding a colleague's decision. Uploader only.
+        denied = self._require_owner(rc, 're-analyze')
+        if denied is not None:
+            return denied
         try:
             r2 = R2StorageService()
             file_bytes = r2.get_file_bytes(rc.r2_key)
@@ -517,6 +564,14 @@ class ReviewContractViewSet(viewsets.ModelViewSet):
         # Check membership in request.data so an absent key is never coerced
         # into a value (form parsers render a missing boolean as False).
         if 'body' in request.data and 'body' in serializer.validated_data:
+            # Reviews are now readable tenant-wide, so a colleague can reach this
+            # endpoint. Rewriting someone else's words is never theirs to do;
+            # `resolved` stays open because resolving a thread is collaborative.
+            if not user_id or str(comment.author_id) != str(user_id):
+                return Response(
+                    {'success': False, 'error': 'Only the comment author can edit this comment.'},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
             body = (serializer.validated_data.get('body') or '').strip()
             if not body:
                 return Response({'success': False, 'error': 'Comment body cannot be empty.'}, status=status.HTTP_400_BAD_REQUEST)
@@ -534,8 +589,28 @@ class ReviewContractViewSet(viewsets.ModelViewSet):
             status=status.HTTP_200_OK,
         )
 
+    def update(self, request, *args, **kwargs):
+        # PUT/PATCH on the review record itself can rewrite title/status/
+        # review_status. Reads are tenant-wide; edits to the record stay with the
+        # uploader, exactly as before this endpoint was widened.
+        denied = self._require_owner(self.get_object(), 'edit')
+        if denied is not None:
+            return denied
+        return super().update(request, *args, **kwargs)
+
+    def partial_update(self, request, *args, **kwargs):
+        denied = self._require_owner(self.get_object(), 'edit')
+        if denied is not None:
+            return denied
+        return super().partial_update(request, *args, **kwargs)
+
     def destroy(self, request, *args, **kwargs):
         rc = self.get_object()
+        # Irreversible: drops the row, its comment thread (CASCADE) and the
+        # stored file. Uploader only.
+        denied = self._require_owner(rc, 'delete')
+        if denied is not None:
+            return denied
         try:
             r2 = R2StorageService()
             r2.delete_file(rc.r2_key)

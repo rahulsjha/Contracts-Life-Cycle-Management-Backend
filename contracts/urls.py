@@ -70,6 +70,14 @@ urlpatterns = [
     # both under /api/v1/ (via this file) and under /api/ as a compatibility alias.
     path('', include('contracts.inhouse_urls')),
 
+    # ========== CONTRACT LIFECYCLE (submit / approve / reject) ==========
+    # These APIViews are the only code paths that ever write Contract.status to
+    # 'pending' / 'approved' / 'rejected'. They must be declared BEFORE the router
+    # include below. Neither `submit` nor `decide` is a registered @action on
+    # ContractViewSet, so no router route is shadowed.
+    path('contracts/<uuid:contract_id>/submit/', views.ContractSubmitView.as_view(), name='contract-submit'),
+    path('contracts/<uuid:contract_id>/decide/', views.ContractDecideView.as_view(), name='contract-decide'),
+
     # ========== HEALTH CHECK ENDPOINT ==========
     path('health/', views.HealthCheckView.as_view(), name='health-check'),
 

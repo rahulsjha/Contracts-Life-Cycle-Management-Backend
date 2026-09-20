@@ -71,6 +71,19 @@ class ReviewContract(models.Model):
     tenant_id = models.UUIDField(db_index=True)
     created_by = models.UUIDField(db_index=True)
 
+    # Optional link back to the drafted contract this review was uploaded for.
+    # Nullable because reviews are independently uploaded files: historically
+    # there was no link at all, and there is no data to derive one from, so every
+    # pre-existing row stays NULL. SET_NULL keeps the review (and its comment
+    # thread) alive if the contract is later deleted.
+    contract = models.ForeignKey(
+        'contracts.Contract',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='reviews',
+    )
+
     title = models.CharField(max_length=255, blank=True, default='')
     original_filename = models.CharField(max_length=255)
     file_type = models.CharField(max_length=24, blank=True, default='')
