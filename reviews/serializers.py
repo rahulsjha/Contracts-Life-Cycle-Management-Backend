@@ -30,6 +30,9 @@ class ClauseRiskSerializer(serializers.Serializer):
 class ReviewContractListSerializer(serializers.ModelSerializer):
     """Lightweight list view of review contracts"""
     analysis_summary = serializers.SerializerMethodField()
+    # The optional link back to a drafted contract. `null` for every review that
+    # was not uploaded in the context of one (which is every pre-existing row).
+    contract_id = serializers.SerializerMethodField()
 
     class Meta:
         model = ReviewContract
@@ -37,6 +40,7 @@ class ReviewContractListSerializer(serializers.ModelSerializer):
             'id',
             'title',
             'original_filename',
+            'contract_id',
             'contract_type',
             'file_type',
             'size_bytes',
@@ -47,6 +51,9 @@ class ReviewContractListSerializer(serializers.ModelSerializer):
             'updated_at',
             'reviewed_at',
         ]
+
+    def get_contract_id(self, obj):
+        return str(obj.contract_id) if obj.contract_id else None
 
     def get_analysis_summary(self, obj):
         analysis = obj.analysis or {}
@@ -62,6 +69,7 @@ class ReviewContractListSerializer(serializers.ModelSerializer):
 
 class ReviewContractDetailSerializer(serializers.ModelSerializer):
     """Comprehensive review contract with all risk details"""
+    contract_id = serializers.SerializerMethodField()
     analysis_summary = serializers.SerializerMethodField()
     high_risk_clauses = serializers.SerializerMethodField()
     medium_risk_clauses = serializers.SerializerMethodField()
@@ -75,6 +83,7 @@ class ReviewContractDetailSerializer(serializers.ModelSerializer):
             'id',
             'title',
             'original_filename',
+            'contract_id',
             'contract_type',
             'file_type',
             'size_bytes',
@@ -95,6 +104,9 @@ class ReviewContractDetailSerializer(serializers.ModelSerializer):
             'updated_at',
             'reviewed_at',
         ]
+
+    def get_contract_id(self, obj):
+        return str(obj.contract_id) if obj.contract_id else None
 
     def get_analysis_summary(self, obj):
         """Extract and format risk scores"""
@@ -173,6 +185,30 @@ class ReviewContractDetailSerializer(serializers.ModelSerializer):
 class ReviewContractCreateSerializer(serializers.Serializer):
     title = serializers.CharField(required=False, allow_blank=True)
     analyze = serializers.BooleanField(required=False, default=True)
+    # Optional link to the contract this review was uploaded for. Both spellings
+    # are accepted so the frontend can send whichever it already has to hand.
+    # The id is only validated for shape here; tenant ownership is enforced in
+    # ReviewContractViewSet.create, which is the layer that knows the tenant.
+    contract = serializers.UUIDField(required=False, allow_null=True)
+    contract_id = serializers.UUIDField(required=False, allow_null=True)
+
+    def to_internal_value(self, data):
+        # Uploads are multipart, which renders an omitted optional id as the empty
+        # string. Drop those so they are treated as "not supplied" rather than
+        # failing UUID validation.
+        try:
+            data = data.dict() if hasattr(data, 'dict') else dict(data)
+        except Exception:
+            return super().to_internal_value(data)
+
+        for key in ('contract', 'contract_id'):
+            if key in data and (data[key] is None or str(data[key]).strip() == ''):
+                data.pop(key)
+        return super().to_internal_value(data)
+
+    def validated_contract_ref(self):
+        """The supplied contract id under either spelling, or None."""
+        return self.validated_data.get('contract') or self.validated_data.get('contract_id')
 
 
 class ReviewAcceptanceSerializer(serializers.Serializer):

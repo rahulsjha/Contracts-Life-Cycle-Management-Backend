@@ -8,6 +8,89 @@ from .models import (
 )
 
 
+# ---------------------------------------------------------------------------
+# Owner (created_by) display-name resolution
+#
+# `Contract.created_by` is a bare UUIDField (no FK to `authentication.User`), so
+# there is nothing to `select_related`. To keep list endpoints at a constant
+# number of queries, `OwnerNameListSerializer` below resolves every distinct
+# `created_by` in the page with a single query and hands the result to the child
+# serializer through `_owner_name_map`.
+#
+# A UUID is never returned: the frontend renders this value verbatim and a raw
+# UUID shown as an owner is worse than an empty cell.
+# ---------------------------------------------------------------------------
+
+
+def _display_name_from_user_row(row: dict) -> str:
+    """full name -> email local-part -> '' (never a UUID)."""
+    full = f"{(row.get('first_name') or '').strip()} {(row.get('last_name') or '').strip()}".strip()
+    if full:
+        return full[:255]
+
+    email = (row.get('email') or '').strip()
+    if email:
+        local_part = email.split('@')[0].strip()
+        if local_part:
+            return local_part[:255]
+
+    return ''
+
+
+def resolve_owner_names(created_by_values) -> dict:
+    """Batch-resolve `{str(user_id): display_name}` for the given ids in ONE query.
+
+    Returns an empty mapping when the user table is unavailable (see
+    `authentication.jwt_auth`) so a degraded user service never breaks a list read.
+    """
+    ids = {str(value).strip() for value in created_by_values if value}
+    ids.discard('')
+    if not ids:
+        return {}
+
+    try:
+        from authentication.models import User
+
+        rows = User.objects.filter(user_id__in=list(ids)).values(
+            'user_id', 'first_name', 'last_name', 'email'
+        )
+        return {str(row['user_id']): _display_name_from_user_row(row) for row in rows}
+    except Exception:
+        return {}
+
+
+class OwnerNameListSerializer(serializers.ListSerializer):
+    """List serializer that prefetches owner display names once per response."""
+
+    def to_representation(self, data):
+        items = list(data)
+        self.child._owner_name_map = resolve_owner_names(
+            getattr(item, 'created_by', None) for item in items
+        )
+        try:
+            return super().to_representation(items)
+        finally:
+            self.child._owner_name_map = None
+
+
+class OwnerNameMixin:
+    """Adds `get_owner_name` for a declared `owner_name = SerializerMethodField()`."""
+
+    def get_owner_name(self, obj) -> str:
+        created_by = getattr(obj, 'created_by', None)
+        if not created_by:
+            return ''
+
+        key = str(created_by)
+        cached = getattr(self, '_owner_name_map', None)
+        if isinstance(cached, dict):
+            # Batched list path: absent id means "no resolvable name".
+            return cached.get(key, '')
+
+        # Single-object path (detail views). One query, one row.
+        return resolve_owner_names([key]).get(key, '')
+
+
 class ContractTemplateSerializer(serializers.ModelSerializer):
     class Meta:
         model = ContractTemplate
@@ -72,12 +155,16 @@ class ContractSerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'tenant_id', 'created_by', 'created_at', 'updated_at']
 
 
-class ContractListSerializer(serializers.ModelSerializer):
+class ContractListSerializer(OwnerNameMixin, serializers.ModelSerializer):
     """Small payload serializer for listing contracts.
 
     Intentionally excludes large fields like `metadata` (often contains rendered_html),
     `clauses`, and `signed_pdf` (binary) to keep list responses fast.
     """
+
+    # Resolved server-side. Batched for the whole page by OwnerNameListSerializer,
+    # so this costs one query per response, not one per row.
+    owner_name = serializers.SerializerMethodField()
 
     class Meta:
         model = Contract
@@ -90,11 +177,26 @@ class ContractListSerializer(serializers.ModelSerializer):
             'counterparty',
             'start_date',
             'end_date',
+            'owner_name',
             'last_edited_at',
             'created_at',
             'updated_at',
         ]
-        read_only_fields = fields
+        # `owner_name` is a declared field and must not be repeated here.
+        read_only_fields = [
+            'id',
+            'title',
+            'contract_type',
+            'status',
+            'value',
+            'counterparty',
+            'start_date',
+            'end_date',
+            'last_edited_at',
+            'created_at',
+            'updated_at',
+        ]
+        list_serializer_class = OwnerNameListSerializer
 
 
 class ContractVersionSerializer(serializers.ModelSerializer):
@@ -110,9 +212,10 @@ class ContractClauseSerializer(serializers.ModelSerializer):
         fields = '__all__'
 
 
-class ContractDetailSerializer(serializers.ModelSerializer):
+class ContractDetailSerializer(OwnerNameMixin, serializers.ModelSerializer):
     latest_version = serializers.SerializerMethodField()
     metadata = serializers.SerializerMethodField()
+    owner_name = serializers.SerializerMethodField()
     # rendered_text/rendered_html are stored in `metadata`.
     # Avoid duplicating large payloads at the top-level.
     
@@ -136,6 +239,7 @@ class ContractDetailSerializer(serializers.ModelSerializer):
             'approved_by',
             'approved_at',
             'created_by',
+            'owner_name',
             'created_at',
             'updated_at',
             'latest_version',
