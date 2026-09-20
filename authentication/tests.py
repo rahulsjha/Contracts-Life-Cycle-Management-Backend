@@ -1,4 +1,9 @@
-"""Authentication API smoke tests."""
+"""Authentication API smoke tests.
+
+The auth app is mounted at `/api/auth/` (`clm_backend/urls.py`). The
+`/api/v1/*` form these tests used is a proxy rewrite that only exists in
+front of the deployed service, so the Django test client 404s on it.
+"""
 
 import json
 
@@ -22,7 +27,7 @@ class AuthenticationAPITest(TestCase):
 
     def test_user_login_success(self):
         response = self.client.post(
-            '/api/v1/auth/login/',
+            '/api/auth/login/',
             data=json.dumps({
                 'email': self.test_email,
                 'password': self.test_password,
@@ -39,7 +44,7 @@ class AuthenticationAPITest(TestCase):
 
     def test_user_login_invalid_credentials(self):
         response = self.client.post(
-            '/api/v1/auth/login/',
+            '/api/auth/login/',
             data=json.dumps({
                 'email': self.test_email,
                 'password': 'wrongpassword',
@@ -52,7 +57,7 @@ class AuthenticationAPITest(TestCase):
 
     def test_get_current_user(self):
         login_response = self.client.post(
-            '/api/v1/auth/login/',
+            '/api/auth/login/',
             data=json.dumps({
                 'email': self.test_email,
                 'password': self.test_password,
@@ -62,7 +67,7 @@ class AuthenticationAPITest(TestCase):
 
         token = login_response.json()['access']
         response = self.client.get(
-            '/api/v1/auth/me/',
+            '/api/auth/me/',
             HTTP_AUTHORIZATION=f'Bearer {token}',
         )
 

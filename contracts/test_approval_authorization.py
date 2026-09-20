@@ -15,10 +15,11 @@ Defect 2 - no approver authorisation on `decide/`.
     with *no* designated approver stays open to the tenant on purpose - see
     `ContractsWithNoDesignatedApproverTests`.
 
-Everything runs on in-memory SQLite, so no test may trigger the
-`current_approvers__contains` JSON lookup (unsupported there). These endpoints
-are plain `APIView`s using `get_object_or_404`, not `ContractViewSet`, so they
-never hit that lookup; the tests only avoid `GET /contracts/` as a non-admin.
+Everything runs on in-memory SQLite. `ContractViewSet.get_queryset` no longer
+needs special handling there - `_approver_scope_q` substitutes an equivalent
+membership test on backends without jsonb containment - but these endpoints are
+plain `APIView`s using `get_object_or_404` rather than `ContractViewSet`, so
+they do not go through that scope at all.
 """
 
 import uuid

@@ -135,3 +135,101 @@ class ContractOwnershipIsolationTests(TestCase):
 		res = self.client.delete(f'/api/v1/contracts/{self.contract1.id}/')
 		self.assertEqual(res.status_code, 204)
 		self.assertFalse(Contract.objects.filter(id=self.contract1.id).exists())
+
+
+class ContractApproverScopeTests(TestCase):
+	"""`ContractViewSet.get_queryset` also shows contracts you are assigned to approve.
+
+	This is the branch that used to be untestable: it compiles to the jsonb
+	containment operator `@>` on Postgres, which SQLite cannot execute.
+	`contracts.views._approver_scope_q` now substitutes an equivalent
+	resolved-in-Python membership test on backends without JSON containment, so
+	these assertions run everywhere and mean the same thing on both.
+	"""
+
+	def setUp(self):
+		import uuid
+
+		self.tenant_id = uuid.uuid4()
+		self.author = User.objects.create_user(
+			email='author@example.com', password='pass1234', tenant_id=self.tenant_id,
+		)
+		self.approver = User.objects.create_user(
+			email='approver@example.com', password='pass1234', tenant_id=self.tenant_id,
+		)
+		self.bystander = User.objects.create_user(
+			email='bystander@example.com', password='pass1234', tenant_id=self.tenant_id,
+		)
+		self.client = APIClient()
+
+	def _contract(self, title, approvers):
+		return Contract.objects.create(
+			tenant_id=self.tenant_id,
+			title=title,
+			status='pending',
+			created_by=self.author.user_id,
+			current_approvers=approvers,
+		)
+
+	def _listed_ids(self, user):
+		self.client.force_authenticate(user=user)
+		res = self.client.get('/api/v1/contracts/')
+		self.assertEqual(res.status_code, 200)
+		payload = res.json()
+		rows = payload.get('results') if isinstance(payload, dict) else payload
+		return {row['id'] for row in (rows or [])}
+
+	def test_assigned_approver_sees_a_contract_they_did_not_create(self):
+		assigned = self._contract('Assigned', [str(self.approver.user_id)])
+
+		self.assertIn(str(assigned.id), self._listed_ids(self.approver))
+
+	def test_bystander_does_not_see_someone_elses_assignment(self):
+		assigned = self._contract('Assigned', [str(self.approver.user_id)])
+
+		self.assertNotIn(str(assigned.id), self._listed_ids(self.bystander))
+
+	def test_author_still_sees_their_own_contract_with_no_approvers(self):
+		mine = self._contract('Mine', [])
+
+		self.assertIn(str(mine.id), self._listed_ids(self.author))
+		self.assertNotIn(str(mine.id), self._listed_ids(self.bystander))
+
+	def test_one_of_several_approvers_matches(self):
+		assigned = self._contract(
+			'Panel',
+			[str(self.bystander.user_id), str(self.approver.user_id)],
+		)
+
+		self.assertIn(str(assigned.id), self._listed_ids(self.approver))
+		self.assertIn(str(assigned.id), self._listed_ids(self.bystander))
+
+	def test_dict_shaped_entries_do_not_match_on_either_backend(self):
+		"""Pins the fallback to `@>` semantics.
+
+		Postgres `current_approvers @> '["<id>"]'` does not match an element of
+		the form `{"user_id": "<id>"}`, so the SQLite fallback must not either -
+		otherwise the test backend would be more permissive than production.
+		"""
+		dictish = self._contract('Dict shaped', [{'user_id': str(self.approver.user_id)}])
+
+		self.assertNotIn(str(dictish.id), self._listed_ids(self.approver))
+
+	def test_admin_like_user_sees_the_whole_tenant(self):
+		assigned = self._contract('Assigned', [str(self.approver.user_id)])
+		admin = User.objects.create_user(
+			email='admin@example.com', password='pass1234',
+			tenant_id=self.tenant_id, is_staff=True,
+		)
+
+		self.assertIn(str(assigned.id), self._listed_ids(admin))
+
+	def test_approver_from_another_tenant_sees_nothing(self):
+		import uuid
+
+		assigned = self._contract('Assigned', [str(self.approver.user_id)])
+		outsider = User.objects.create_user(
+			email='outsider@example.com', password='pass1234', tenant_id=uuid.uuid4(),
+		)
+
+		self.assertNotIn(str(assigned.id), self._listed_ids(outsider))

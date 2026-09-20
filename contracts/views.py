@@ -19,7 +19,7 @@ from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
 from django.shortcuts import get_object_or_404
-from django.db import transaction, connection
+from django.db import transaction, connection, connections
 from django.db.models import BigIntegerField, Q
 from django.db.models.expressions import RawSQL
 from django.db.models.fields.json import KeyTextTransform
@@ -128,8 +128,14 @@ def _normalize_approver_ids(raw) -> set:
 
     The column is a free-form JSONField with no writer in the backend, so be
     liberal about its shape: bare ids, or dicts keyed by user_id/id/approver_id.
-    Membership is tested in Python on purpose - `current_approvers__contains`
-    is a JSON containment lookup that SQLite cannot execute.
+    Membership is tested in Python on purpose, because this feeds a per-object
+    authorization decision rather than a queryset filter.
+
+    Note this is deliberately *more* liberal than `_approver_scope_q` below,
+    which mirrors the Postgres `@>` containment semantics exactly (top-level
+    bare strings only). Widening the list filter to dict shapes would change
+    what `GET /contracts/` returns in production, which is not this helper's
+    job.
     """
     if not raw:
         return set()
@@ -150,6 +156,43 @@ def _normalize_approver_ids(raw) -> set:
         if value:
             ids.add(value)
     return ids
+
+
+def _approver_scope_q(qs, user_id: str) -> Q:
+    """`Q` matching contracts in `qs` that list `user_id` in `current_approvers`.
+
+    Production runs on Postgres, where `current_approvers__contains=[user_id]`
+    compiles to the jsonb containment operator `@>` and is evaluated in the
+    database. That lookup is unsupported on SQLite (Django raises
+    `NotSupportedError` from `django.db.models.fields.json`), which is what the
+    test suite runs on.
+
+    So branch on the exact capability flag Django itself checks before raising,
+    `connection.features.supports_json_field_contains`:
+
+      * Postgres -> return the identical `Q(current_approvers__contains=[...])`
+        node the code has always used. The compiled SQL, and therefore the
+        query plan, is byte-for-byte unchanged in production.
+      * SQLite   -> resolve membership in Python over `(id, current_approvers)`
+        for the already tenant-scoped queryset and return `Q(id__in=...)`.
+
+    The fallback matches `@>` semantics deliberately narrowly: a bare string
+    element at the top level of a JSON array. `@> '["<id>"]'` does not match a
+    `{"user_id": ...}` object either, so the two backends agree on exactly the
+    same set of rows.
+    """
+    features = connections[qs.db].features
+    if features.supports_json_field_contains:
+        return Q(current_approvers__contains=[user_id])
+
+    approver_contract_ids = [
+        contract_id
+        for contract_id, approvers in qs.values_list('id', 'current_approvers')
+        if isinstance(approvers, list) and any(
+            isinstance(entry, str) and entry == user_id for entry in approvers
+        )
+    ]
+    return Q(id__in=approver_contract_ids)
 
 
 def _contract_approval_rows(contract, statuses=('pending',)):
@@ -1004,7 +1047,10 @@ class ContractViewSet(viewsets.ModelViewSet):
             user_id = self._user_id_str()
             if not user_id:
                 return Contract.objects.none()
-            qs = qs.filter(Q(created_by=user_id) | Q(current_approvers__contains=[user_id]))
+            # `_approver_scope_q` keeps the Postgres jsonb `@>` filter exactly
+            # as it was and only substitutes an equivalent, resolved-in-Python
+            # membership test on backends without JSON containment (SQLite).
+            qs = qs.filter(Q(created_by=user_id) | _approver_scope_q(qs, user_id))
 
         # Contract list endpoints should be fast and small. Defer large/binary columns
         # so Postgres/Django don't pull them over the wire.
