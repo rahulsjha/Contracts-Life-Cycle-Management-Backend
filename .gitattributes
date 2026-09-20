@@ -1,0 +1,20 @@
+# Files the container executes must keep LF endings regardless of the platform
+# they are checked out on. With core.autocrlf=true on Windows, a fresh clone
+# rewrites entrypoint.sh to CRLF; the shebang then reads "/bin/sh\r", which
+# Linux reports as "failed to load /app/entrypoint.sh: no such file or
+# directory" — an error that points at the script rather than the interpreter.
+# The blobs are already stored as LF, so this only governs checkout.
+*.sh text eol=lf
+
+# Same reasoning for anything else read by the image at build or run time.
+Dockerfile text eol=lf
+*.dockerfile text eol=lf
+.dockerignore text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+
+# Let git decide for ordinary sources; normalise to LF in the repository.
+*.py text
+*.txt text
+*.json text
+*.md text

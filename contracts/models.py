@@ -334,6 +334,7 @@ class WorkflowLog(models.Model):
     ACTION_CHOICES = [
         ('created', 'Created'),
         ('submitted', 'Submitted for Approval'),
+        ('resubmitted', 'Resubmitted for Approval'),
         ('approved', 'Approved'),
         ('rejected', 'Rejected'),
         ('executed', 'Executed'),

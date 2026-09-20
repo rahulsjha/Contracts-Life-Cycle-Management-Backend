@@ -64,6 +64,7 @@ from .services import (
 )
 from .clause_seed import ensure_tenant_clause_library_seeded
 from .constraint_library import CONSTRAINT_LIBRARY
+from approvals.models import ApprovalModel
 from authentication.r2_service import R2StorageService
 from notifications.email_service import EmailService
 from notifications.models import ContractSummaryEmailLog
@@ -80,6 +81,196 @@ def get_signnow_api_service() -> SignNowAPIService:
     if _signnow_api_service is None:
         _signnow_api_service = SignNowAPIService()
     return _signnow_api_service
+
+
+# ============================================================================
+# APPROVAL AUTHORIZATION HELPERS
+# ============================================================================
+#
+# There are two places a contract approver can be designated in this codebase:
+#
+#   1. `Contract.current_approvers` - a JSONField list of user ids. Read by
+#      `ContractViewSet.get_queryset` to widen a non-admin's visible queryset.
+#   2. `approvals.models.ApprovalModel` rows (db_table 'approvals') with
+#      entity_type='contract' and entity_id=<contract id>. `approver_id` on a
+#      pending row is the approver; `workflows.engine.WorkflowEngine.approve`
+#      treats a NULL `approver_id` as an unassigned slot anyone may action.
+#
+# Neither is populated by any routed endpoint today, so most contracts have no
+# designated approver at all. The helpers below therefore fall back to the
+# historical permissive behaviour rather than making such contracts
+# undecidable - see `_check_contract_decision_permission`.
+
+# Contract statuses that `POST /contracts/<id>/submit/` accepts. `rejected` is
+# included so an approver asking for changes is not a dead end: the author
+# edits and resubmits, which starts a new review round.
+SUBMITTABLE_STATUSES = ('draft', 'rejected')
+
+
+def _is_admin_like_user(user) -> bool:
+    """True for tenant admins / superadmins / Django staff.
+
+    Mirrors `ContractViewSet._is_admin_like`, which is the only existing
+    definition of an admin-like caller in this app.
+    """
+    if not user:
+        return False
+    return bool(
+        getattr(user, 'is_superuser', False)
+        or getattr(user, 'is_staff', False)
+        or getattr(user, 'is_superadmin', False)
+        or getattr(user, 'is_admin', False)
+    )
+
+
+def _normalize_approver_ids(raw) -> set:
+    """Coerce `Contract.current_approvers` into a set of id strings.
+
+    The column is a free-form JSONField with no writer in the backend, so be
+    liberal about its shape: bare ids, or dicts keyed by user_id/id/approver_id.
+    Membership is tested in Python on purpose - `current_approvers__contains`
+    is a JSON containment lookup that SQLite cannot execute.
+    """
+    if not raw:
+        return set()
+    if isinstance(raw, (str, uuid.UUID)):
+        entries = [raw]
+    elif isinstance(raw, dict):
+        entries = raw.get('approvers') or raw.get('users') or list(raw.values())
+    else:
+        entries = raw
+
+    ids = set()
+    for entry in entries or []:
+        if isinstance(entry, dict):
+            value = entry.get('user_id') or entry.get('id') or entry.get('approver_id')
+        else:
+            value = entry
+        value = str(value or '').strip()
+        if value:
+            ids.add(value)
+    return ids
+
+
+def _contract_approval_rows(contract, statuses=('pending',)):
+    """`ApprovalModel` rows designating approvers for `contract`.
+
+    Errors are deliberately not swallowed: this feeds an authorization
+    decision, and a silent `[]` would read as "nobody is designated" and open
+    the contract up.
+    """
+    return list(
+        ApprovalModel.objects.filter(
+            tenant_id=contract.tenant_id,
+            entity_type='contract',
+            entity_id=contract.id,
+            status__in=list(statuses),
+        )
+    )
+
+
+def _check_contract_decision_permission(contract, user):
+    """Decide whether `user` may approve/reject `contract`.
+
+    Returns `(allowed: bool, basis: str, message: str)`.
+
+    Allowed when the caller is admin-like, is named in
+    `Contract.current_approvers`, holds a pending `ApprovalModel` row for the
+    contract, or the contract has an unassigned pending approval slot.
+
+    When *nothing* designates an approver the call is allowed and recorded with
+    basis 'no_designated_approvers'. This is deliberate: no routed endpoint
+    writes `current_approvers` (it is not a field on any contract serializer)
+    and `WorkflowEngine.create_approvals` has no caller, so a strict check
+    would make every existing contract permanently undecidable - a far worse
+    outcome than the current permissiveness.
+    """
+    user_id = str(getattr(user, 'user_id', '') or '').strip()
+
+    if _is_admin_like_user(user):
+        return True, 'admin', ''
+
+    designated = _normalize_approver_ids(contract.current_approvers)
+    rows = _contract_approval_rows(contract, statuses=('pending',))
+    row_ids = {str(row.approver_id) for row in rows if row.approver_id}
+    has_unassigned_slot = any(row.approver_id is None for row in rows)
+
+    if not designated and not rows:
+        return True, 'no_designated_approvers', ''
+
+    if user_id and (user_id in designated or user_id in row_ids):
+        return True, 'designated_approver', ''
+
+    if has_unassigned_slot:
+        return True, 'unassigned_approval_slot', ''
+
+    return False, 'denied', (
+        'You are not an approver for this contract. Only a designated '
+        'approver or a tenant administrator can approve or reject it.'
+    )
+
+
+def _start_new_approval_round(contract):
+    """Close the previous review round and re-open it for the approvers.
+
+    Returns `(superseded, reissued)`.
+
+    Superseding: `WorkflowEngine.get_approval_status` counts every
+    `ApprovalModel` row for an entity with no notion of which round it belongs
+    to, so an 'approved' row from the round that ended in rejection would
+    otherwise still be counted as an approval for the new round. 'expired' is
+    the engine's own terminal state for superseded rows (`WorkflowEngine.reject`
+    writes it); it is not listed in `ApprovalModel.STATUS_CHOICES`, but choices
+    are not enforced at the database level, so no migration is needed.
+
+    Re-issuing: expiring alone would also erase the *designation*. An approver
+    whose only claim on the contract was a pending row would silently lose it,
+    the contract would fall back to "no designated approver", and
+    `WorkflowEngine.get_pending_approvals` (which filters on status='pending')
+    would stop showing the contract in their queue. So each distinct approver
+    from the closed round gets one fresh pending row for the new round. A NULL
+    `approver_id` is preserved as such - the engine treats it as an unassigned
+    slot anyone may action.
+
+    Rejected rows are left alone: they are already historical, and they can only
+    push the engine's `all_approved` toward False, which is the safe direction.
+    """
+    stale = list(
+        ApprovalModel.objects.filter(
+            tenant_id=contract.tenant_id,
+            entity_type='contract',
+            entity_id=contract.id,
+            status__in=['pending', 'approved'],
+        )
+    )
+    if not stale:
+        return 0, 0
+
+    superseded = ApprovalModel.objects.filter(
+        id__in=[row.id for row in stale]
+    ).update(status='expired')
+
+    fresh = []
+    seen = set()
+    for row in stale:
+        key = str(row.approver_id) if row.approver_id else None
+        if key in seen:
+            continue
+        seen.add(key)
+        fresh.append(
+            ApprovalModel(
+                tenant_id=row.tenant_id,
+                entity_type=row.entity_type,
+                entity_id=row.entity_id,
+                requester_id=row.requester_id,
+                approver_id=row.approver_id,
+                status='pending',
+                comment='Awaiting review (resubmission)',
+            )
+        )
+    ApprovalModel.objects.bulk_create(fresh)
+
+    return superseded, len(fresh)
 
 
 # ============================================================================
@@ -196,42 +387,91 @@ class ContractDetailView(APIView):
 
 
 class ContractSubmitView(APIView):
+    """POST /contracts/<id>/submit/ - put a contract into review.
+
+    Accepts `draft` (first submission) and `rejected` (resubmission after an
+    approver asked for changes). Without the `rejected` case a rejected
+    contract could never re-enter the lifecycle: nothing anywhere moves it back
+    to `draft`, so the author could edit forever and never resubmit.
+
+    A resubmission starts a *new* review round, so it must not inherit the
+    previous round's approvals - see `_start_new_approval_round` and
+    the `is_approved` reset below.
+    """
+
     permission_classes = [IsAuthenticated]
-    
+
     def post(self, request, contract_id):
         if not request.user.tenant_id:
             return Response(
                 {'error': 'Tenant ID is required'},
                 status=status.HTTP_400_BAD_REQUEST
             )
-        
+
         contract = get_object_or_404(
             Contract,
             id=contract_id,
             tenant_id=request.user.tenant_id
         )
-        
-        if contract.status != 'draft':
+
+        if contract.status not in SUBMITTABLE_STATUSES:
             return Response(
                 {'error': f'Cannot submit contract with status "{contract.status}"'},
                 status=status.HTTP_400_BAD_REQUEST
             )
-        
+
+        previous_status = contract.status
+        is_resubmission = previous_status == 'rejected'
+
         try:
             with transaction.atomic():
+                superseded = 0
+                reissued = 0
+                update_fields = ['status', 'updated_at']
                 contract.status = 'pending'
-                contract.save()
-                
+
+                if is_resubmission:
+                    # The previous round is over. Retire its approval rows so
+                    # a stale approval cannot count toward the new round
+                    # (re-issuing each approver a fresh pending row), and
+                    # clear the parallel `is_approved` flag written by the
+                    # viewset `approve` action - otherwise a contract that was
+                    # approved, then rejected, then resubmitted would still
+                    # pass the `is_approved` gate on download/send/sign while
+                    # it is back under review.
+                    superseded, reissued = _start_new_approval_round(contract)
+                    contract.is_approved = False
+                    contract.approved_by = None
+                    contract.approved_at = None
+                    update_fields += ['is_approved', 'approved_by', 'approved_at']
+
+                contract.save(update_fields=update_fields)
+
+                review_round = WorkflowLog.objects.filter(
+                    contract=contract,
+                    action__in=('submitted', 'resubmitted'),
+                ).count() + 1
+
                 WorkflowLog.objects.create(
                     contract=contract,
-                    action='submitted',
+                    action='resubmitted' if is_resubmission else 'submitted',
                     performed_by=request.user.user_id,
-                    comment='Submitted for approval'
+                    comment=(
+                        'Resubmitted for approval after rejection'
+                        if is_resubmission
+                        else 'Submitted for approval'
+                    ),
+                    metadata={
+                        'previous_status': previous_status,
+                        'review_round': review_round,
+                        'superseded_approvals': superseded,
+                        'reissued_approvals': reissued,
+                    },
                 )
-            
+
             serializer = ContractSerializer(contract)
             return Response(serializer.data)
-            
+
         except Exception as e:
             return Response(
                 {'error': f'Failed to submit contract: {str(e)}'},
@@ -240,34 +480,52 @@ class ContractSubmitView(APIView):
 
 
 class ContractDecideView(APIView):
+    """POST /contracts/<id>/decide/ - approve or reject a pending contract.
+
+    Only a designated approver (or an admin-like caller) may decide. See
+    `_check_contract_decision_permission` for how "designated" is resolved and
+    why a contract with no designated approver at all stays open to the tenant.
+    """
+
     permission_classes = [IsAuthenticated]
-    
+
     def post(self, request, contract_id):
         if not request.user.tenant_id:
             return Response(
                 {'error': 'Tenant ID is required'},
                 status=status.HTTP_400_BAD_REQUEST
             )
-        
+
         contract = get_object_or_404(
             Contract,
             id=contract_id,
             tenant_id=request.user.tenant_id
         )
-        
+
         serializer = ContractDecisionSerializer(data=request.data)
         if not serializer.is_valid():
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-        
+
         decision = serializer.validated_data['decision']
-        comment = serializer.validated_data.get('comment', '')
-        
+        # The serializer field is `comments` (plural); reading `comment` here
+        # silently dropped every reviewer note.
+        comment = serializer.validated_data.get('comments', '')
+
+        allowed, basis, denial_message = _check_contract_decision_permission(
+            contract, request.user
+        )
+        if not allowed:
+            return Response(
+                {'error': denial_message},
+                status=status.HTTP_403_FORBIDDEN
+            )
+
         if contract.status != 'pending':
             return Response(
                 {'error': f'Cannot decide on contract with status "{contract.status}"'},
                 status=status.HTTP_400_BAD_REQUEST
             )
-        
+
         try:
             with transaction.atomic():
                 if decision == 'approve':
@@ -276,19 +534,20 @@ class ContractDecideView(APIView):
                 else:
                     contract.status = 'rejected'
                     action = 'rejected'
-                
-                contract.save()
-                
+
+                contract.save(update_fields=['status', 'updated_at'])
+
                 WorkflowLog.objects.create(
                     contract=contract,
                     action=action,
                     performed_by=request.user.user_id,
-                    comment=comment or f'Contract {action}'
+                    comment=comment or f'Contract {action}',
+                    metadata={'authorization': basis},
                 )
-            
+
             serializer = ContractSerializer(contract)
             return Response(serializer.data)
-            
+
         except Exception as e:
             return Response(
                 {'error': f'Failed to process decision: {str(e)}'},
@@ -670,14 +929,7 @@ class ContractViewSet(viewsets.ModelViewSet):
 
     def _is_admin_like(self) -> bool:
         user = getattr(self, 'request', None) and getattr(self.request, 'user', None)
-        if not user:
-            return False
-        return bool(
-            getattr(user, 'is_superuser', False)
-            or getattr(user, 'is_staff', False)
-            or getattr(user, 'is_superadmin', False)
-            or getattr(user, 'is_admin', False)
-        )
+        return _is_admin_like_user(user)
 
     def _user_id_str(self) -> str:
         user = getattr(self, 'request', None) and getattr(self.request, 'user', None)
