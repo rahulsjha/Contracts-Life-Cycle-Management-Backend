@@ -1,5 +1,5 @@
 from rest_framework import serializers
-from .models import ReviewContract
+from .models import ReviewContract, ReviewComment
 
 
 class RiskScoreSummarySerializer(serializers.Serializer):
@@ -188,3 +188,86 @@ class ReviewRejectionSerializer(serializers.Serializer):
         required=False,
         help_text="List of suggested changes"
     )
+
+
+def resolve_author_display_name(user_id, fallback_email: str = '') -> str:
+    """Resolve a human-readable display name for a user id.
+
+    Order: full name -> email local-part -> 'Reviewer'. Never returns a bare UUID.
+    Mirrors `contracts.inhouse_esign_views._owner_display_name`, but falls back to
+    the email local-part rather than the full address.
+    """
+    email = (fallback_email or '').strip()
+    try:
+        from authentication.models import User
+
+        row = User.objects.filter(user_id=user_id).values('first_name', 'last_name', 'email').first()
+        if row:
+            full = f"{(row.get('first_name') or '').strip()} {(row.get('last_name') or '').strip()}".strip()
+            if full:
+                return full[:255]
+            email = (row.get('email') or '').strip() or email
+    except Exception:
+        # User table unavailable (see authentication.jwt_auth) - fall through.
+        pass
+
+    if email:
+        local_part = email.split('@')[0].strip()
+        if local_part:
+            return local_part[:255]
+
+    return 'Reviewer'
+
+
+class ReviewCommentSerializer(serializers.ModelSerializer):
+    """Read shape for a review comment (matches the frontend contract exactly)."""
+
+    author_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ReviewComment
+        fields = [
+            'id',
+            'review_contract',
+            'author_id',
+            'author_name',
+            'body',
+            'anchor_text',
+            'resolved',
+            'created_at',
+            'updated_at',
+        ]
+        read_only_fields = [
+            'id',
+            'review_contract',
+            'author_id',
+            'author_name',
+            'created_at',
+            'updated_at',
+        ]
+
+    def get_author_name(self, obj):
+        name = (obj.author_name or '').strip()
+        if name:
+            return name
+        return resolve_author_display_name(obj.author_id)
+
+
+class ReviewCommentCreateSerializer(serializers.Serializer):
+    """Create a comment on a review contract"""
+    body = serializers.CharField(required=True, allow_blank=False, help_text="Comment text")
+    anchor_text = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+        # DRF trims whitespace by default; the anchor must stay byte-for-byte
+        # identical to the document selection the frontend highlights.
+        trim_whitespace=False,
+        help_text="Verbatim document text this comment is anchored to",
+    )
+
+
+class ReviewCommentUpdateSerializer(serializers.Serializer):
+    """Partially update a comment (resolve / edit body)"""
+    body = serializers.CharField(required=False, allow_blank=False, help_text="Updated comment text")
+    resolved = serializers.BooleanField(required=False, help_text="Mark the comment resolved/unresolved")
