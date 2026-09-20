@@ -10,19 +10,23 @@ from django.utils import timezone
 from django.conf import settings
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
-from rest_framework.parsers import FormParser, MultiPartParser
+from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from authentication.r2_service import R2StorageService
 
-from .models import ReviewContract
+from .models import ReviewContract, ReviewComment
 from .serializers import (
     ReviewContractCreateSerializer,
     ReviewContractDetailSerializer,
     ReviewContractListSerializer,
     ReviewAcceptanceSerializer,
     ReviewRejectionSerializer,
+    ReviewCommentSerializer,
+    ReviewCommentCreateSerializer,
+    ReviewCommentUpdateSerializer,
+    resolve_author_display_name,
 )
 from .services import (
     attach_clause_matches,
@@ -38,6 +42,12 @@ from .services import (
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 ALLOWED_EXTENSIONS = {"pdf", "docx", "txt"}
+
+# The comment endpoints accept JSON (the review upload endpoints are multipart only),
+# so each comment @action opts JSONParser back in.
+COMMENT_PARSERS = [JSONParser, FormParser, MultiPartParser]
+# UUID4 as rendered by DRF/DefaultRouter; keeps non-UUID ids from reaching the ORM.
+UUID_RE = r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
 
 
 class ReviewContractViewSet(viewsets.ModelViewSet):
@@ -423,6 +433,106 @@ class ReviewContractViewSet(viewsets.ModelViewSet):
             'message': f'Flagged {len(issues)} issue(s)',
             'review_contract': ReviewContractDetailSerializer(rc).data
         }, status=status.HTTP_200_OK)
+
+    # ------------------------------------------------------------------
+    # Review comments
+    #
+    # Nested under the review detail route so that `self.get_object()` applies
+    # `get_queryset()` tenant/owner scoping to the parent before any comment is
+    # read or written. A review outside the caller's scope 404s here, exactly as
+    # it does for every other detail action on this viewset.
+    # ------------------------------------------------------------------
+
+    @action(detail=True, methods=['get', 'post'], url_path='comments', parser_classes=COMMENT_PARSERS)
+    def comments(self, request, pk=None):
+        """List (GET) or create (POST) comments on a review contract."""
+        rc = self.get_object()
+
+        if request.method.upper() == 'POST':
+            user = request.user
+            user_id = getattr(user, 'user_id', None)
+            if not user_id:
+                return Response({'success': False, 'error': 'Missing user id'}, status=status.HTTP_400_BAD_REQUEST)
+
+            serializer = ReviewCommentCreateSerializer(data=request.data)
+            serializer.is_valid(raise_exception=True)
+
+            body = (serializer.validated_data.get('body') or '').strip()
+            if not body:
+                return Response({'success': False, 'error': 'Comment body cannot be empty.'}, status=status.HTTP_400_BAD_REQUEST)
+            # NOT stripped: anchor_text must stay verbatim so the frontend can
+            # match it against the exact document selection.
+            anchor_text = serializer.validated_data.get('anchor_text') or ''
+
+            comment = ReviewComment.objects.create(
+                review_contract=rc,
+                tenant_id=rc.tenant_id,
+                author_id=user_id,
+                author_name=resolve_author_display_name(user_id, getattr(user, 'email', '') or ''),
+                body=body,
+                anchor_text=anchor_text,
+            )
+            return Response(
+                {'success': True, 'comment': ReviewCommentSerializer(comment).data},
+                status=status.HTTP_201_CREATED,
+            )
+
+        qs = rc.comments.all().order_by('created_at')
+        return Response(
+            {'success': True, 'comments': ReviewCommentSerializer(qs, many=True).data},
+            status=status.HTTP_200_OK,
+        )
+
+    @action(
+        detail=True,
+        methods=['patch', 'delete'],
+        url_path=f'comments/(?P<comment_id>{UUID_RE})',
+        parser_classes=COMMENT_PARSERS,
+    )
+    def comment_detail(self, request, pk=None, comment_id=None):
+        """Update (PATCH) or delete (DELETE) a single comment."""
+        rc = self.get_object()
+
+        # Always look the comment up *through* the authorised parent.
+        comment = rc.comments.filter(pk=comment_id).first()
+        if comment is None:
+            return Response({'success': False, 'error': 'Comment not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        user_id = getattr(request.user, 'user_id', None)
+
+        if request.method.upper() == 'DELETE':
+            # `user_id` is a str from the JWT claims; `author_id` is a UUID.
+            if not user_id or str(comment.author_id) != str(user_id):
+                return Response(
+                    {'success': False, 'error': 'Only the comment author can delete this comment.'},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+            comment.delete()
+            return Response({'success': True}, status=status.HTTP_200_OK)
+
+        serializer = ReviewCommentUpdateSerializer(data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+
+        update_fields = []
+        # Check membership in request.data so an absent key is never coerced
+        # into a value (form parsers render a missing boolean as False).
+        if 'body' in request.data and 'body' in serializer.validated_data:
+            body = (serializer.validated_data.get('body') or '').strip()
+            if not body:
+                return Response({'success': False, 'error': 'Comment body cannot be empty.'}, status=status.HTTP_400_BAD_REQUEST)
+            comment.body = body
+            update_fields.append('body')
+        if 'resolved' in request.data and 'resolved' in serializer.validated_data:
+            comment.resolved = bool(serializer.validated_data.get('resolved'))
+            update_fields.append('resolved')
+
+        if update_fields:
+            comment.save(update_fields=update_fields + ['updated_at'])
+
+        return Response(
+            {'success': True, 'comment': ReviewCommentSerializer(comment).data},
+            status=status.HTTP_200_OK,
+        )
 
     def destroy(self, request, *args, **kwargs):
         rc = self.get_object()

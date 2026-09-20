@@ -101,3 +101,48 @@ class ReviewContract(models.Model):
 
     def __str__(self):
         return f"{self.title or self.original_filename} ({self.id})"
+
+
+class ReviewComment(models.Model):
+    """A reviewer comment on a `ReviewContract`, optionally anchored to document text.
+
+    Unlike `ReviewContract.review_notes` (which is overwritten wholesale by the
+    accept/reject/flag-issues actions), comments are durable, individually
+    addressable rows.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+
+    review_contract = models.ForeignKey(
+        ReviewContract,
+        on_delete=models.CASCADE,
+        related_name='comments',
+    )
+
+    # Denormalised from the parent review so the row can never be read
+    # cross-tenant even if queried outside the nested route.
+    tenant_id = models.UUIDField(db_index=True)
+
+    author_id = models.UUIDField(db_index=True)
+    # Display name resolved server-side at creation time. Stored so that list
+    # reads do not need an extra user lookup per row and keep working when the
+    # user table is unavailable (see authentication.jwt_auth).
+    author_name = models.CharField(max_length=255, blank=True, default='')
+
+    body = models.TextField()
+    # Verbatim document text this comment is anchored to. Blank for general comments.
+    anchor_text = models.TextField(blank=True, default='')
+    resolved = models.BooleanField(default=False)
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'review_comments'
+        ordering = ['created_at']
+        indexes = [
+            models.Index(fields=['review_contract', 'created_at']),
+        ]
+
+    def __str__(self):
+        return f"Comment {self.id} on {self.review_contract_id}"
