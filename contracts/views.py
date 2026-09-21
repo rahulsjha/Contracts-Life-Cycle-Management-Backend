@@ -96,10 +96,13 @@ def get_signnow_api_service() -> SignNowAPIService:
 #      pending row is the approver; `workflows.engine.WorkflowEngine.approve`
 #      treats a NULL `approver_id` as an unassigned slot anyone may action.
 #
-# Neither is populated by any routed endpoint today, so most contracts have no
-# designated approver at all. The helpers below therefore fall back to the
-# historical permissive behaviour rather than making such contracts
-# undecidable - see `_check_contract_decision_permission`.
+# `ContractSubmitView` now writes both in a single transaction when the submit
+# request names approvers, or when the tenant has configured a default approver
+# list in its settings (`tenants.settings_schema`). Contracts submitted before
+# that change - and contracts submitted with no designation resolvable - still
+# have no designated approver at all, so the helpers below keep the historical
+# permissive fallback rather than making those contracts undecidable; see
+# `_check_contract_decision_permission`.
 
 # Contract statuses that `POST /contracts/<id>/submit/` accepts. `rejected` is
 # included so an approver asking for changes is not a dead end: the author
@@ -126,8 +129,9 @@ def _is_admin_like_user(user) -> bool:
 def _normalize_approver_ids(raw) -> set:
     """Coerce `Contract.current_approvers` into a set of id strings.
 
-    The column is a free-form JSONField with no writer in the backend, so be
-    liberal about its shape: bare ids, or dicts keyed by user_id/id/approver_id.
+    `ContractSubmitView` writes it as a flat list of bare id strings, but the
+    column is a free-form JSONField that predates that writer, so be liberal
+    about its shape: bare ids, or dicts keyed by user_id/id/approver_id.
     Membership is tested in Python on purpose, because this feeds a per-object
     authorization decision rather than a queryset filter.
 
@@ -222,11 +226,14 @@ def _check_contract_decision_permission(contract, user):
     contract, or the contract has an unassigned pending approval slot.
 
     When *nothing* designates an approver the call is allowed and recorded with
-    basis 'no_designated_approvers'. This is deliberate: no routed endpoint
-    writes `current_approvers` (it is not a field on any contract serializer)
-    and `WorkflowEngine.create_approvals` has no caller, so a strict check
-    would make every existing contract permanently undecidable - a far worse
-    outcome than the current permissiveness.
+    basis 'no_designated_approvers'. This is deliberate and still necessary:
+    `ContractSubmitView` designates approvers only when the request names them
+    or the tenant has configured a default, and every contract submitted before
+    that endpoint learned to do so has an empty `current_approvers` and no
+    approval rows. A strict check would make all of those permanently
+    undecidable - a far worse outcome than the remaining permissiveness. Once a
+    tenant configures `contract_config.default_approver_ids`, every new
+    submission takes the `designated_approver` path instead.
     """
     user_id = str(getattr(user, 'user_id', '') or '').strip()
 
@@ -314,6 +321,180 @@ def _start_new_approval_round(contract):
     ApprovalModel.objects.bulk_create(fresh)
 
     return superseded, len(fresh)
+
+
+class ApproverDesignationError(ValueError):
+    """Raised when a submit request names approvers that cannot be used."""
+
+    def __init__(self, payload: dict):
+        self.payload = payload
+        super().__init__(str(payload))
+
+
+def _parse_requested_approver_ids(data):
+    """Read `approver_ids` off a submit body.
+
+    Returns `None` when the client did not mention approvers at all (the
+    pre-existing clients post `{}`), and a possibly-empty list of id strings
+    when it did. The distinction matters: *absent* means "fall back to the
+    tenant default", while an explicit `[]` means "this contract has no
+    designated approver", which is a deliberate instruction and must not be
+    quietly overridden by the tenant default.
+    """
+    if not isinstance(data, dict):
+        return None
+
+    for key in ('approver_ids', 'approvers'):
+        if key not in data:
+            continue
+        raw = data.get(key)
+        if raw is None:
+            return []
+        if isinstance(raw, (str, uuid.UUID)):
+            raw = [raw]
+        if not isinstance(raw, (list, tuple)):
+            raise ApproverDesignationError(
+                {'approver_ids': 'Expected a list of user ids.'}
+            )
+        ids = []
+        for entry in raw:
+            if isinstance(entry, dict):
+                entry = entry.get('user_id') or entry.get('id') or entry.get('approver_id')
+            text = str(entry or '').strip()
+            if not text:
+                continue
+            try:
+                ids.append(str(uuid.UUID(text)))
+            except (TypeError, ValueError):
+                raise ApproverDesignationError(
+                    {'approver_ids': f'"{entry}" is not a valid user id.'}
+                )
+        # Preserve the caller's order; drop duplicates.
+        seen = set()
+        deduped = []
+        for entry in ids:
+            if entry not in seen:
+                seen.add(entry)
+                deduped.append(entry)
+        return deduped
+
+    return None
+
+
+def _tenant_default_approver_ids(tenant_id):
+    """The tenant-wide fallback approver list, or `[]`.
+
+    Stored by the settings endpoint at
+    `TenantModel.metadata['settings']['contract_config']['default_approver_ids']`
+    (see `tenants.settings_schema`). A tenant that has not configured one keeps
+    the historical behaviour: submit designates nobody.
+
+    Deliberately best-effort - a missing or malformed tenant row must not make
+    submission fail, it just means there is no default.
+    """
+    if not tenant_id:
+        return []
+    try:
+        from tenants.models import TenantModel
+
+        tenant = TenantModel.objects.filter(id=tenant_id).only('metadata').first()
+        if not tenant:
+            return []
+        metadata = tenant.metadata if isinstance(tenant.metadata, dict) else {}
+        section = (metadata.get('settings') or {}).get('contract_config') or {}
+        raw = section.get('default_approver_ids') or []
+        if not isinstance(raw, (list, tuple)):
+            return []
+        out = []
+        for entry in raw:
+            try:
+                out.append(str(uuid.UUID(str(entry).strip())))
+            except (TypeError, ValueError):
+                continue
+        return out
+    except Exception:
+        logger.warning('Could not read default approvers for tenant %s', tenant_id, exc_info=True)
+        return []
+
+
+def _filter_approvers_in_tenant(approver_ids, tenant_id):
+    """Keep only ids that belong to a user in `tenant_id`, in caller order."""
+    if not approver_ids:
+        return []
+
+    from authentication.models import User
+
+    known = {
+        str(uid)
+        for uid in User.objects.filter(
+            user_id__in=approver_ids, tenant_id=tenant_id
+        ).values_list('user_id', flat=True)
+    }
+    return [uid for uid in approver_ids if uid in known]
+
+
+def _validate_approvers_in_tenant(approver_ids, tenant_id):
+    """Every id must belong to a user in `tenant_id`.
+
+    Without this a client could designate a user from another tenant, which
+    would both leak the contract into that tenant's approval queue and widen
+    `ContractViewSet.get_queryset` for an outsider.
+    """
+    if not approver_ids:
+        return []
+
+    kept = set(_filter_approvers_in_tenant(approver_ids, tenant_id))
+    unknown = [uid for uid in approver_ids if uid not in kept]
+    if unknown:
+        raise ApproverDesignationError({
+            'approver_ids': (
+                'Not a member of this tenant: ' + ', '.join(unknown)
+            ),
+            'invalid_approver_ids': unknown,
+        })
+    return list(approver_ids)
+
+
+def _designate_contract_approvers(contract, approver_ids, requester_id):
+    """Replace the contract's approver designation.
+
+    Must be called inside the caller's `transaction.atomic()` block, together
+    with the status change, so a contract can never end up `pending` with no
+    approver row or vice versa.
+
+    Retires any live approval rows (same 'expired' terminal state
+    `_start_new_approval_round` uses, so `WorkflowEngine.get_approval_status`
+    does not count a previous round) and issues one fresh pending row per
+    designated approver. `Contract.current_approvers` is written by the caller;
+    it must be a flat list of bare id strings because `_approver_scope_q`
+    mirrors the Postgres jsonb `@>` containment semantics, which match only
+    top-level strings.
+
+    Returns `(superseded, created)`.
+    """
+    superseded = ApprovalModel.objects.filter(
+        tenant_id=contract.tenant_id,
+        entity_type='contract',
+        entity_id=contract.id,
+        status__in=['pending', 'approved'],
+    ).update(status='expired')
+
+    rows = [
+        ApprovalModel(
+            tenant_id=contract.tenant_id,
+            entity_type='contract',
+            entity_id=contract.id,
+            requester_id=requester_id,
+            approver_id=uuid.UUID(approver_id),
+            status='pending',
+            comment='Awaiting approval',
+        )
+        for approver_id in approver_ids
+    ]
+    if rows:
+        ApprovalModel.objects.bulk_create(rows)
+
+    return superseded, len(rows)
 
 
 # ============================================================================
@@ -430,7 +611,7 @@ class ContractDetailView(APIView):
 
 
 class ContractSubmitView(APIView):
-    """POST /contracts/<id>/submit/ - put a contract into review.
+    """POST /contracts/<id>/submit/ - put a contract into review and designate approvers.
 
     Accepts `draft` (first submission) and `rejected` (resubmission after an
     approver asked for changes). Without the `rejected` case a rejected
@@ -440,6 +621,32 @@ class ContractSubmitView(APIView):
     A resubmission starts a *new* review round, so it must not inherit the
     previous round's approvals - see `_start_new_approval_round` and
     the `is_approved` reset below.
+
+    Request body (all optional; `{}` is still valid and is what the current
+    client sends):
+
+        {"approver_ids": ["<user uuid>", ...]}
+
+    Resolution order for the designation:
+
+      1. `approver_ids` in the request body. An explicit `[]` means "no
+         designated approver" and is honoured as such.
+      2. Absent -> the tenant default at
+         `TenantModel.metadata['settings']['contract_config']['default_approver_ids']`,
+         written by `PATCH /api/v1/tenants/me/settings/`. Ids there that no
+         longer resolve to a member of the tenant are skipped rather than
+         refused: stale configuration must not brick every submission in the
+         tenant. Ids in the *request* are validated strictly instead.
+      3. Neither -> nothing is designated and the contract behaves exactly as
+         it did before this change. That is what keeps the existing client,
+         which posts `{}`, working unchanged.
+
+    When a designation is resolved, `Contract.current_approvers` and the
+    `approvals.ApprovalModel` rows are written in the *same* transaction as the
+    status change. Submission is therefore one atomic operation: there is no
+    longer a window in which a contract is `pending` with nobody able to
+    approve it, which is what the two-call client flow (submit, then create the
+    approval row) could leave behind when the second call failed.
     """
 
     permission_classes = [IsAuthenticated]
@@ -463,6 +670,45 @@ class ContractSubmitView(APIView):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
+        # Resolve (and fully validate) the approver designation *before*
+        # opening the transaction, so a bad id is a clean 400 rather than a
+        # rolled-back write.
+        try:
+            requested = _parse_requested_approver_ids(request.data)
+        except ApproverDesignationError as exc:
+            return Response(exc.payload, status=status.HTTP_400_BAD_REQUEST)
+
+        if requested is not None:
+            # Ids the caller named. A bad one is a client error, so say so
+            # rather than silently designating a different set of people.
+            designation = requested
+            approver_source = 'request'
+            try:
+                _validate_approvers_in_tenant(designation, request.user.tenant_id)
+            except ApproverDesignationError as exc:
+                return Response(exc.payload, status=status.HTTP_400_BAD_REQUEST)
+        else:
+            # The tenant default is configuration, not input, and it goes stale
+            # on its own when a named approver leaves. Refusing the submit then
+            # would brick every `{}` submission in the tenant - including the
+            # existing client's - until an administrator edits the setting. So
+            # skip ids that no longer resolve, keep the survivors, and fall all
+            # the way back to "nobody designated" if none are left, which is
+            # exactly the pre-existing behaviour.
+            configured = _tenant_default_approver_ids(request.user.tenant_id)
+            designation = _filter_approvers_in_tenant(
+                configured, request.user.tenant_id
+            )
+            if len(designation) != len(configured):
+                logger.warning(
+                    'Tenant %s has default approvers that are no longer members: %s',
+                    request.user.tenant_id,
+                    sorted(set(configured) - set(designation)),
+                )
+            approver_source = 'tenant_default' if designation else 'none'
+            if not designation:
+                designation = None
+
         previous_status = contract.status
         is_resubmission = previous_status == 'rejected'
 
@@ -473,16 +719,28 @@ class ContractSubmitView(APIView):
                 update_fields = ['status', 'updated_at']
                 contract.status = 'pending'
 
-                if is_resubmission:
+                if designation is not None:
+                    # An explicit designation supersedes whatever the previous
+                    # round held, so this replaces `_start_new_approval_round`
+                    # rather than running alongside it - running both would
+                    # re-issue a stale approver *and* create the new rows.
+                    superseded, reissued = _designate_contract_approvers(
+                        contract, designation, request.user.user_id
+                    )
+                    contract.current_approvers = list(designation)
+                    update_fields.append('current_approvers')
+                elif is_resubmission:
                     # The previous round is over. Retire its approval rows so
                     # a stale approval cannot count toward the new round
-                    # (re-issuing each approver a fresh pending row), and
-                    # clear the parallel `is_approved` flag written by the
+                    # (re-issuing each approver a fresh pending row).
+                    superseded, reissued = _start_new_approval_round(contract)
+
+                if is_resubmission:
+                    # Clear the parallel `is_approved` flag written by the
                     # viewset `approve` action - otherwise a contract that was
                     # approved, then rejected, then resubmitted would still
                     # pass the `is_approved` gate on download/send/sign while
                     # it is back under review.
-                    superseded, reissued = _start_new_approval_round(contract)
                     contract.is_approved = False
                     contract.approved_by = None
                     contract.approved_at = None
@@ -509,11 +767,23 @@ class ContractSubmitView(APIView):
                         'review_round': review_round,
                         'superseded_approvals': superseded,
                         'reissued_approvals': reissued,
+                        'approver_source': approver_source,
+                        'designated_approvers': list(designation or []),
                     },
                 )
 
             serializer = ContractSerializer(contract)
-            return Response(serializer.data)
+            # `ContractSerializer` carries no `current_approvers` field, so the
+            # designation is reported alongside it rather than inside it. The
+            # body stays a superset of what it was, so existing callers that
+            # read `status` off it are unaffected.
+            return Response({
+                **serializer.data,
+                'current_approvers': list(contract.current_approvers or []),
+                'approver_source': approver_source,
+                'approvals_created': reissued,
+                'approvals_superseded': superseded,
+            })
 
         except Exception as e:
             return Response(
@@ -548,6 +818,25 @@ class ContractDecideView(APIView):
         serializer = ContractDecisionSerializer(data=request.data)
         if not serializer.is_valid():
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+        # `contract_id` is optional in the body (the URL already carries it),
+        # but when it *is* sent it must agree with the URL. It used to be
+        # required and then ignored, so a client that posted the wrong id in
+        # the body silently decided a different contract than it named - the
+        # URL won without a word. Disagreement is a client bug; say so.
+        body_contract_id = serializer.validated_data.get('contract_id')
+        if body_contract_id is not None and str(body_contract_id) != str(contract_id):
+            return Response(
+                {
+                    'error': (
+                        'contract_id in the request body does not match the URL. '
+                        'Omit it, or send the same id.'
+                    ),
+                    'url_contract_id': str(contract_id),
+                    'body_contract_id': str(body_contract_id),
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         decision = serializer.validated_data['decision']
         # The serializer field is `comments` (plural); reading `comment` here

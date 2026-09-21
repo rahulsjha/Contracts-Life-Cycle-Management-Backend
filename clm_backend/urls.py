@@ -38,6 +38,12 @@ urlpatterns = [
     path('api/v1/', include('calendar_events.urls')),
     path('api/v1/', include('workflows.urls')),
     path('api/v1/', include('approvals.urls')),
+
+    # Tenant-scoped workspace settings. `tenants.urls` exposes ONLY the
+    # singleton `tenants/me/settings/` endpoint - the `TenantViewSet` in that
+    # app stays unrouted on purpose (see its docstring).
+    path('api/v1/', include('tenants.urls')),
+
     path('api/v1/', include('authentication.dashboard_urls')),
 
     # Search endpoints (used by frontend ApiClient under /api/search/)
