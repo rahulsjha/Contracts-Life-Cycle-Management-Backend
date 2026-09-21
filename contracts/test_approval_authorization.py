@@ -13,7 +13,9 @@ Defect 2 - no approver authorisation on `decide/`.
     `Contract.current_approvers`, or holding a pending `approvals.ApprovalModel`
     row for the contract) or admin-like, and answers 403 otherwise. A contract
     with *no* designated approver stays open to the tenant on purpose - see
-    `ContractsWithNoDesignatedApproverTests`.
+    `ContractsWithNoDesignatedApproverTests`. `submit/` designates approvers
+    server-side now; that path is covered in
+    `contracts/test_submit_designates_approvers.py`.
 
 Everything runs on in-memory SQLite. `ContractViewSet.get_queryset` no longer
 needs special handling there - `_approver_scope_q` substitutes an equivalent
@@ -336,8 +338,8 @@ class DecideAuthorizationViaCurrentApproversTests(ApprovalLifecycleTestCase):
         self.assertEqual(contract.status, 'pending')
 
     def test_approver_entries_may_be_dicts(self):
-        """`current_approvers` has no writer in the backend, so tolerate the
-        obvious richer shape as well as bare ids."""
+        """`ContractSubmitView` writes bare ids, but the column predates
+        that writer, so tolerate the obvious richer shape as well."""
         contract = self._make_contract(
             'pending',
             approvers=[{'user_id': str(self.approver.user_id), 'step': 'legal'}],
@@ -469,12 +471,14 @@ class DecideAuthorizationViaApprovalRowsTests(ApprovalLifecycleTestCase):
 class ContractsWithNoDesignatedApproverTests(ApprovalLifecycleTestCase):
     """The deliberate fallback.
 
-    No routed endpoint writes `Contract.current_approvers` (it is not a field
-    on any contract serializer) and `WorkflowEngine.create_approvals` has no
-    caller, so in practice every existing contract has an empty approver set.
-    Refusing those would make the whole approval lifecycle undecidable, which
-    is worse than the permissiveness being fixed. They stay open to the tenant,
-    and the WorkflowLog records why.
+    `ContractSubmitView` designates approvers only when the submit request
+    names them or the tenant has configured `contract_config.default_approver_ids`,
+    so a contract submitted before that endpoint learned to do so - or submitted
+    with neither source available - still has an empty approver set. Refusing
+    those would make them permanently undecidable, which is worse than the
+    permissiveness being fixed. They stay open to the tenant, and the
+    WorkflowLog records why. See
+    `contracts/test_submit_designates_approvers.py` for the designated path.
     """
 
     def test_any_tenant_member_can_decide_an_undesignated_contract(self):

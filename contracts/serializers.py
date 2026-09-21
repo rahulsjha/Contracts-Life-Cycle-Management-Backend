@@ -314,8 +314,15 @@ class WorkflowLogSerializer(serializers.ModelSerializer):
 
 
 class ContractDecisionSerializer(serializers.Serializer):
-    """Serializer for contract decision/approval"""
-    contract_id = serializers.UUIDField(required=True)
+    """Serializer for contract decision/approval.
+
+    `contract_id` is optional: `POST /contracts/<id>/decide/` already carries
+    the id in the URL, and that is the one the view acts on. It stays accepted
+    (rather than being removed) so the existing client, which sends it, keeps
+    working - but `ContractDecideView` now rejects a body id that disagrees
+    with the URL instead of silently ignoring it.
+    """
+    contract_id = serializers.UUIDField(required=False, allow_null=True)
     decision = serializers.ChoiceField(choices=['approve', 'reject'], required=True)
     comments = serializers.CharField(required=False, allow_blank=True)
 

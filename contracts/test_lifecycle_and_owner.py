@@ -259,16 +259,40 @@ class ContractLifecycleRouteTests(TestCase):
             WorkflowLog.objects.filter(contract=contract, action='rejected').exists()
         )
 
-    def test_decide_requires_contract_id_in_body(self):
-        """Documents the view's actual contract: `contract_id` is required."""
+    def test_decide_accepts_a_body_without_contract_id(self):
+        """Documents the view's contract: `contract_id` in the body is optional.
+
+        It used to be *required* and then never compared against the URL, so
+        the URL silently won. Both halves of that are now fixed: the body id
+        may be omitted (the URL already carries it), and when it is sent it
+        must agree - see `test_decide_rejects_a_mismatched_contract_id`.
+        """
         contract = self._make_contract('pending')
         res = self.client.post(
             f'/api/v1/contracts/{contract.id}/decide/',
             {'decision': 'approve'},
             format='json',
         )
+        self.assertEqual(res.status_code, 200)
+        contract.refresh_from_db()
+        self.assertEqual(contract.status, 'approved')
+
+    def test_decide_rejects_a_mismatched_contract_id(self):
+        contract = self._make_contract('pending')
+        other = self._make_contract('pending')
+
+        res = self.client.post(
+            f'/api/v1/contracts/{contract.id}/decide/',
+            {'contract_id': str(other.id), 'decision': 'approve'},
+            format='json',
+        )
+
         self.assertEqual(res.status_code, 400)
-        self.assertIn('contract_id', res.json())
+        self.assertIn('does not match the URL', res.json()['error'])
+        contract.refresh_from_db()
+        other.refresh_from_db()
+        self.assertEqual(contract.status, 'pending')
+        self.assertEqual(other.status, 'pending')
 
     def test_decide_rejects_non_pending(self):
         contract = self._make_contract('draft')
