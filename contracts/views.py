@@ -18,9 +18,11 @@ from rest_framework.decorators import action, api_view, permission_classes, pars
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
+from rest_framework.pagination import PageNumberPagination
+from django.core.paginator import Page as DjangoPage
 from django.shortcuts import get_object_or_404
 from django.db import transaction, connection, connections
-from django.db.models import BigIntegerField, Q
+from django.db.models import BigIntegerField, Count, OuterRef, Q, Subquery, Window
 from django.db.models.expressions import RawSQL
 from django.db.models.fields.json import KeyTextTransform
 from django.db.models.functions import Cast, Coalesce, Length
@@ -1252,12 +1254,93 @@ class ClauseViewSet(viewsets.ModelViewSet):
         return Response({'suggestions': suggestions})
 
 
+class WindowCountPagination(PageNumberPagination):
+    """`PageNumberPagination` that gets `count` from the page query itself.
+
+    Stock `PageNumberPagination` asks Django's `Paginator` for `.count`, which
+    issues a separate `SELECT COUNT(*)`. Against the Supabase pooler that COUNT
+    costs ~0.09ms of execution and ~320ms of round trip, so it is pure latency.
+
+    Instead annotate `COUNT(*) OVER ()` onto the page query. Postgres evaluates
+    window functions after `WHERE` but before `ORDER BY ... LIMIT`, so the value
+    on any returned row is the total number of *filtered* rows - exactly what
+    the separate COUNT returned. The `WHERE` clause is untouched: the window
+    only adds a column to the `SELECT` list, so the plan and the rows are the
+    same and tenant/approver scoping is unaffected.
+
+    The response body is byte-for-byte the stock one: `count`, `next`,
+    `previous`, `results`.
+
+    Falls back to `super()` (one extra COUNT, as before) whenever the fast path
+    cannot answer: a backend without `OVER ()`, `?page=last`, a malformed page
+    number, or an empty page beyond the first - where no row carries the count
+    and DRF's own "Invalid page" handling has to run.
+    """
+
+    count_alias = '_page_total'
+
+    def paginate_queryset(self, queryset, request, view=None):
+        page_size = self.get_page_size(request)
+        if not page_size:
+            return None
+
+        if not connections[queryset.db].features.supports_over_clause:
+            return super().paginate_queryset(queryset, request, view)
+
+        raw_page = request.query_params.get(self.page_query_param, 1)
+        if raw_page in self.last_page_strings:
+            return super().paginate_queryset(queryset, request, view)
+        try:
+            page_number = int(raw_page)
+        except (TypeError, ValueError):
+            return super().paginate_queryset(queryset, request, view)
+        if page_number < 1:
+            return super().paginate_queryset(queryset, request, view)
+
+        offset = (page_number - 1) * page_size
+        if offset >= 2 ** 31:
+            # Absurd page number: don't hand Postgres an out-of-range OFFSET,
+            # let DRF count and raise "Invalid page" the way it always has.
+            return super().paginate_queryset(queryset, request, view)
+
+        rows = list(
+            queryset.annotate(**{self.count_alias: Window(Count('pk'))})
+            [offset:offset + page_size]
+        )
+
+        if rows:
+            count = int(getattr(rows[0], self.count_alias) or 0)
+        elif page_number == 1:
+            count = 0
+        else:
+            # Beyond the last page: nothing carries the count, and DRF must
+            # raise its own NotFound. Rare, and it costs the COUNT we saved.
+            return super().paginate_queryset(queryset, request, view)
+
+        paginator = self.django_paginator_class([], page_size)
+        # `Paginator.count` is a cached_property; seeding the instance dict
+        # skips the COUNT query while `num_pages`/`has_next` stay correct.
+        paginator.count = count
+        page = DjangoPage(rows, page_number, paginator)
+
+        if paginator.num_pages > 1 and self.template is not None:
+            # Browsable-API page controls, exactly as stock DRF sets them.
+            self.display_page_controls = True
+
+        self.request = request
+        self.page = page
+        return list(page)
+
+
 class ContractViewSet(viewsets.ModelViewSet):
     """
     API endpoint for contracts with generation, approval, and version management
     """
     permission_classes = [IsAuthenticated]
     parser_classes = [MultiPartParser, FormParser, JSONParser]
+    # Same response body as the DRF default, one fewer round trip. See
+    # `WindowCountPagination`.
+    pagination_class = WindowCountPagination
 
     def _is_admin_like(self) -> bool:
         user = getattr(self, 'request', None) and getattr(self.request, 'user', None)
@@ -1344,6 +1427,30 @@ class ContractViewSet(viewsets.ModelViewSet):
         # Contract list endpoints should be fast and small. Defer large/binary columns
         # so Postgres/Django don't pull them over the wire.
         if getattr(self, 'action', None) == 'list':
+            # `Contract.created_by` is a bare UUID with no FK, so there is
+            # nothing to `select_related`. Resolving it used to be a second
+            # round trip (one batched `clm_users` query per response); pulling
+            # the three name columns in as correlated subqueries makes it part
+            # of the page query instead. Each subquery is a primary-key lookup
+            # on `clm_users` for at most `page_size` rows, and it only adds
+            # columns to the SELECT list - the WHERE clause, and therefore the
+            # tenant/approver scoping above, is unchanged.
+            #
+            # `OwnerNameListSerializer` falls back to the batched query when
+            # these aliases are absent, so the detail path is untouched.
+            #
+            # Trade-off: `resolve_owner_names` swallowed failures so a broken
+            # user table degraded to blank names. Folding the columns into the
+            # page query means a broken `clm_users` fails the list instead. It
+            # is the same Postgres database on the same connection, so such a
+            # failure already fails the contracts query itself.
+            from authentication.models import User as _OwnerUser
+            _owner = _OwnerUser.objects.filter(user_id=OuterRef('created_by'))
+            qs = qs.annotate(
+                _owner_first_name=Subquery(_owner.values('first_name')[:1]),
+                _owner_last_name=Subquery(_owner.values('last_name')[:1]),
+                _owner_email=Subquery(_owner.values('email')[:1]),
+            )
             return (
                 qs.defer(
                     'signed_pdf',
@@ -2754,17 +2861,19 @@ Relevant clause library (optional):
             return Response(cached)
         
         queryset = Contract.objects.filter(tenant_id=tenant_id)
-        
-        # Get status counts
-        stats = queryset.aggregate(
-            total=Count('id'),
-            draft=Count('id', filter=Q(status='draft')),
-            pending=Count('id', filter=Q(status='pending')),
-            approved=Count('id', filter=Q(status='approved')),
-            rejected=Count('id', filter=Q(status='rejected')),
-            executed=Count('id', filter=Q(status='executed'))
-        )
-        
+
+        # Status counts. Combined with the monthly trends below into ONE
+        # aggregate: they scan the same tenant rows, and on the Supabase pooler
+        # a second round trip costs ~0.33s against ~0.1ms of execution.
+        status_expressions = {
+            'total': Count('id'),
+            'draft': Count('id', filter=Q(status='draft')),
+            'pending': Count('id', filter=Q(status='pending')),
+            'approved': Count('id', filter=Q(status='approved')),
+            'rejected': Count('id', filter=Q(status='rejected')),
+            'executed': Count('id', filter=Q(status='executed')),
+        }
+
         # Monthly trends for the last 6 months. This loop used to run two COUNT
         # queries per month (12 round trips); the same numbers now come from a
         # single conditional aggregate.
@@ -2779,21 +2888,23 @@ Relevant clause library (optional):
             in_month = Q(created_at__gte=month_start, created_at__lt=month_end)
             trend_expressions[f'm{idx}_approved'] = Count('id', filter=in_month & Q(status='approved'))
             trend_expressions[f'm{idx}_rejected'] = Count('id', filter=in_month & Q(status='rejected'))
-        trend_counts = queryset.aggregate(**trend_expressions)
-        
+
+        # One round trip for all 18 conditional counts.
+        counts = queryset.aggregate(**status_expressions, **trend_expressions)
+
         monthly_trends = [
             {
                 'month': month_start.strftime('%b'),
-                'approved': trend_counts[f'm{idx}_approved'],
-                'rejected': trend_counts[f'm{idx}_rejected'],
+                'approved': counts[f'm{idx}_approved'],
+                'rejected': counts[f'm{idx}_rejected'],
             }
             for idx, (month_start, _) in enumerate(month_windows)
         ]
-        
+
         payload = {
-            **stats,
-            'monthly_trends': monthly_trends
+            key: counts[key] for key in status_expressions
         }
+        payload['monthly_trends'] = monthly_trends
         try:
             cache.set(cache_key, payload, 60)
         except Exception:

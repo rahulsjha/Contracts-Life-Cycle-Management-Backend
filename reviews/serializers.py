@@ -1,3 +1,5 @@
+import json
+
 from rest_framework import serializers
 from .models import ReviewContract, ReviewComment
 
@@ -56,8 +58,7 @@ class ReviewContractListSerializer(serializers.ModelSerializer):
         return str(obj.contract_id) if obj.contract_id else None
 
     def get_analysis_summary(self, obj):
-        analysis = obj.analysis or {}
-        summary = analysis.get('analysis_summary', {})
+        summary = self._summary_for(obj)
         if summary:
             return {
                 'risk_score': summary.get('risk_score'),
@@ -65,6 +66,35 @@ class ReviewContractListSerializer(serializers.ModelSerializer):
                 'clauses_count': summary.get('clauses_count'),
             }
         return None
+
+    @staticmethod
+    def _summary_for(obj) -> dict:
+        """The `analysis_summary` sub-document, without loading `analysis`.
+
+        `ReviewContractViewSet.get_queryset` annotates `_analysis_summary` on the
+        list action so the database returns just this fragment and leaves the
+        (potentially multi-kB) `analysis` blob where it is. The annotation is
+        absent on every other path - `update`/`partial_update` re-serialise the
+        instance `get_object()` returned - so fall back to the loaded field then.
+
+        `hasattr`, not truthiness: an annotated NULL (no `analysis_summary` key)
+        is a real answer and must not send us back to `obj.analysis`, which on a
+        deferred instance would cost an extra query per row.
+        """
+        if hasattr(obj, '_analysis_summary'):
+            summary = obj._analysis_summary
+        else:
+            summary = (obj.analysis or {}).get('analysis_summary', {})
+
+        # Postgres hands the fragment back already decoded; some backends
+        # (and older drivers) return it as a JSON string.
+        if isinstance(summary, str):
+            try:
+                summary = json.loads(summary)
+            except (ValueError, TypeError):
+                return {}
+
+        return summary if isinstance(summary, dict) else {}
 
 
 class ReviewContractDetailSerializer(serializers.ModelSerializer):
