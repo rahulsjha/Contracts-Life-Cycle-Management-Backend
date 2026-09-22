@@ -1,10 +1,17 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import os
 import uuid
 import mimetypes
 
+from urllib.parse import urlencode
+
+from django.core.cache import cache
+from django.db.models.fields.json import KeyTransform
+from django.db.models.signals import post_delete, post_save
+from django.dispatch import receiver
 from django.http import HttpResponse, FileResponse
 from django.utils import timezone
 from django.conf import settings
@@ -49,10 +56,77 @@ COMMENT_PARSERS = [JSONParser, FormParser, MultiPartParser]
 # UUID4 as rendered by DRF/DefaultRouter; keeps non-UUID ids from reaching the ORM.
 UUID_RE = r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
 
+# ----------------------------------------------------------------------------
+# Review list caching
+#
+# The list page is read on every visit to the Review screen and changes only
+# when someone in the tenant uploads, re-analyses, decides on or deletes a
+# review. It is cached per tenant behind a version token: invalidating means
+# dropping the token, after which the next reader mints a new one and every key
+# built from the old token is unreachable (and expires on its own). That avoids
+# having to enumerate the page/query-string permutations a tenant may have
+# cached.
+#
+#   reviews:list:ver:{tenant}                      -> version token
+#   reviews:list:{tenant}:{version}:{fingerprint}  -> a rendered list response
+#
+# The fingerprint covers the host, path and the full query string (`q`, `page`,
+# ...), so two different queries never share an entry.
+#
+# The TTL is deliberately short. It is the safety net for the one mutation that
+# changes a listed field without passing through this viewset: deleting a
+# `contracts.Contract` bulk-nulls `review_contracts.contract_id` via
+# `on_delete=SET_NULL`, which is a queryset UPDATE and therefore fires no signal
+# anyone can hook. `contract_id` is in the list payload, so that edit would
+# otherwise stay hidden until the next write.
+REVIEW_LIST_CACHE_TTL = int(os.getenv('REVIEW_LIST_CACHE_TTL', '60'))
+REVIEW_LIST_VERSION_TTL = int(os.getenv('REVIEW_LIST_VERSION_TTL', '86400'))
+
+
+def _list_version_key(tenant_id) -> str:
+    return f'reviews:list:ver:{tenant_id}'
+
+
+def invalidate_review_list_cache(tenant_id) -> None:
+    """Drop the tenant's cached review list. Never raises."""
+    if not tenant_id:
+        return
+    try:
+        cache.delete(_list_version_key(tenant_id))
+    except Exception:
+        pass
+
 
 class ReviewContractViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated]
     parser_classes = (MultiPartParser, FormParser)
+
+    # Exactly the columns `ReviewContractListSerializer` renders.
+    #
+    # The four it does not read - `extracted_text`, `analysis`, `embedding` and
+    # `review_text` - are the bulk of the row. On one real tenant, 10 rows weigh
+    # 89 kB on the wire (61 kB of it `extracted_text`) to produce a 4.5 kB
+    # response; a full page of 50 would be several megabytes pulled across the
+    # pooler and thrown away.
+    #
+    # Deferring is applied to `list` alone. Every other action wants the whole
+    # record - `_is_owner` reads `created_by`, the comment actions read
+    # `tenant_id`, the detail serializer reads `analysis` and `review_text` -
+    # and on a deferred instance each of those would cost its own extra query.
+    LIST_FIELDS = (
+        'id',
+        'title',
+        'original_filename',
+        'contract_id',
+        'contract_type',
+        'file_type',
+        'size_bytes',
+        'status',
+        'review_status',
+        'created_at',
+        'updated_at',
+        'reviewed_at',
+    )
 
     def get_queryset(self):
         # Reviews are visible to the whole tenant: a review is a shared work item
@@ -72,7 +146,77 @@ class ReviewContractViewSet(viewsets.ModelViewSet):
         if q:
             from django.db.models import Q
             qs = qs.filter(Q(title__icontains=q) | Q(original_filename__icontains=q))
+
+        if self.action == 'list':
+            # `analysis_summary` is a handful of scalars buried in a JSON blob
+            # that can run to several kB. Pulling the summary out in the database
+            # keeps the rest of the blob there; the serializer uses the
+            # annotation when it is present and falls back to `obj.analysis`
+            # (the full record) for every other action.
+            qs = qs.only(*self.LIST_FIELDS).annotate(
+                _analysis_summary=KeyTransform('analysis_summary', 'analysis')
+            )
         return qs
+
+    # ------------------------------------------------------------------
+    # List caching (see the key/invalidation notes at the top of this module)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _list_version(tenant_id):
+        """The tenant's current list-cache token, or None if caching is unusable."""
+        key = _list_version_key(tenant_id)
+        try:
+            version = cache.get(key)
+            if version is None:
+                version = uuid.uuid4().hex
+                # `add` rather than `set`: two readers racing on a cold cache
+                # settle on one token instead of each minting their own.
+                if not cache.add(key, version, REVIEW_LIST_VERSION_TTL):
+                    version = cache.get(key) or version
+            return str(version)
+        except Exception:
+            return None
+
+    def _list_cache_key(self, request, tenant_id):
+        version = self._list_version(tenant_id)
+        if version is None:
+            return None
+        fingerprint = hashlib.sha256(
+            '|'.join(
+                (
+                    request.get_host(),
+                    request.path,
+                    urlencode(sorted(request.query_params.lists()), doseq=True),
+                )
+            ).encode('utf-8')
+        ).hexdigest()[:32]
+        return f'reviews:list:{tenant_id}:{version}:{fingerprint}'
+
+    def list(self, request, *args, **kwargs):
+        # A tenant claim is what scopes this endpoint, and without one the
+        # queryset is empty by design. Nothing is cached in that case, so a
+        # tenantless request can never read from - or write to - a tenant's
+        # entry. Every key is scoped by tenant id.
+        tenant_id = getattr(request.user, 'tenant_id', None)
+        cache_key = self._list_cache_key(request, tenant_id) if tenant_id else None
+
+        if cache_key:
+            try:
+                cached = cache.get(cache_key)
+            except Exception:
+                cached = None
+            if cached is not None:
+                return Response(cached)
+
+        response = super().list(request, *args, **kwargs)
+
+        if cache_key and response.status_code == 200:
+            try:
+                cache.set(cache_key, response.data, REVIEW_LIST_CACHE_TTL)
+            except Exception:
+                pass
+        return response
 
     def _is_owner(self, rc: ReviewContract) -> bool:
         """True when the caller uploaded this review.
@@ -617,3 +761,27 @@ class ReviewContractViewSet(viewsets.ModelViewSet):
         except Exception:
             pass
         return super().destroy(request, *args, **kwargs)
+
+
+# ----------------------------------------------------------------------------
+# List-cache invalidation
+#
+# Hung off the model rather than off each action, because every way a review
+# reaches or leaves the list ends in a save or a delete: upload (`create`),
+# re-analysis (`analyze`), the accept / reject / flag-issues decisions, `update`
+# / `partial_update`, `destroy`, and any row written directly through the ORM
+# from outside this viewset. One receiver covers all of them and cannot be
+# forgotten when a new action is added.
+#
+# Registration is safe here: the cache is only ever populated by `list` above,
+# so this module is necessarily imported before any entry can exist.
+#
+# The one writer this cannot see is `contracts.Contract.delete()`, which nulls
+# `review_contracts.contract_id` through `on_delete=SET_NULL` - a queryset
+# UPDATE that emits no per-row signal. REVIEW_LIST_CACHE_TTL bounds that.
+# ----------------------------------------------------------------------------
+
+@receiver(post_save, sender=ReviewContract, dispatch_uid='reviews.invalidate_list_on_save')
+@receiver(post_delete, sender=ReviewContract, dispatch_uid='reviews.invalidate_list_on_delete')
+def _invalidate_review_list_cache(sender, instance, **kwargs):
+    invalidate_review_list_cache(getattr(instance, 'tenant_id', None))

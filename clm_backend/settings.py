@@ -162,9 +162,57 @@ DB_PORT = os.getenv('DB_PORT', '5432')
 # - Session pooler is typically port 5432 and has a small fixed pool_size.
 # - Transaction pooler is typically port 6543 and is the recommended option for Django.
 # This project defaults to transaction mode when using the pooler host, unless explicitly overridden.
+#
+# Measured 2026-09-22 against aws-1-ap-southeast-2.pooler.supabase.com: BOTH ports
+# authenticate with the project credentials and both honour the startup
+# `-c statement_timeout=...` below (verified with SHOW statement_timeout -> 2min).
+# `idle_in_transaction_session_timeout` is silently dropped by the pooler on both
+# ports (comes back 0); that is harmless under transaction pooling, which never
+# leaves a transaction idle, but do not rely on it as a safety net.
 DB_POOLER_MODE = (os.getenv('DB_POOLER_MODE', '') or '').strip().lower()  # 'transaction' | 'session'
 DB_POOLER_TRANSACTION_PORT = os.getenv('DB_POOLER_TRANSACTION_PORT', '6543')
 DB_POOLER_SESSION_PORT = os.getenv('DB_POOLER_SESSION_PORT', '5432')
+
+# --- Per-request connection health check -----------------------------------
+#
+# Django runs `SELECT 1` (postgresql `is_usable()`) once per request whenever a
+# *persistent* connection is reused, so it only costs anything when
+# CONN_MAX_AGE > 0. It is what stops a connection the pooler reaped while the
+# worker was idle from surfacing as a 500 on the next request.
+#
+# Measured cost on the deployed service (Cloud Run asia-south1 -> Supabase
+# pooler ap-southeast-2, ~230ms RTT): that probe is one full round trip, ~230ms
+# on EVERY request that touches the database.
+#
+# This probe is INVISIBLE to query counting: `is_usable()` opens a raw psycopg2
+# cursor and never passes through Django's instrumentation, so it shows up in
+# neither `connection.queries` nor `CaptureQueriesContext`. /api/auth/me/ counts
+# as 2 ORM queries but costs 3 database round trips — do not size this endpoint
+# from a query count. Measured end-to-end against the real transaction pooler
+# (318ms RTT from the measuring host, 7 samples per arm, repeated twice):
+# 955-972ms with the check on versus 655-656ms with it off. The delta is one
+# round trip, a third of the endpoint's cost, returning no data.
+#
+# How much is it actually buying? Measured 2026-09-22 against the transaction
+# pooler on :6543 with the same libpq keepalives configured below: a connection
+# idled for 60s, 180s and 420s survived all three times and answered in ~330ms.
+# Since CONN_MAX_AGE=600 recycles the connection at 600s anyway, the window in
+# which this probe can save a request is roughly 420-600s of idleness — narrow.
+# That is one trial per duration at one moment in time, though, and it says
+# nothing about a pooler restart, a Supabase maintenance event or a network
+# blip, which are the scenarios the check actually exists for.
+#
+# So the default stays True (correctness over speed), and this is a knob rather
+# than a decision. Set DB_CONN_HEALTH_CHECKS=false to buy back ~1 RTT per
+# request — measured 955-972ms -> 655-656ms on /api/auth/me/ — accepting the
+# failure mode: a connection killed server-side while the worker was idle
+# produces one OperationalError 500 before the worker reconnects. The libpq
+# keepalives below make that socket fail fast but do NOT make Django recover
+# from it; Django does not retry. Before flipping it, idle a :6543 connection
+# for longer than CONN_MAX_AGE and confirm the behaviour you get.
+DB_CONN_HEALTH_CHECKS = (
+    os.getenv('DB_CONN_HEALTH_CHECKS', 'true').strip().lower() in ('1', 'true', 'yes', 'y', 'on')
+)
 
 
 def _parse_database_url(database_url: str) -> dict:
@@ -207,6 +255,10 @@ def _parse_database_url(database_url: str) -> dict:
             user = env_user
             if not password and env_password:
                 password = env_password
+    # NOTE: this is only the *default*. DB_CONN_MAX_AGE always wins, and the
+    # deployed service sets it to 600. See the CONN_MAX_AGE commentary below
+    # `USING_SUPABASE_POOLER` for why that is correct against a *transaction*
+    # pooler and what it costs.
     default_conn_max_age = 0 if using_pooler else 60
     conn_max_age = int(os.getenv('DB_CONN_MAX_AGE', str(default_conn_max_age)))
 
@@ -218,7 +270,9 @@ def _parse_database_url(database_url: str) -> dict:
         'HOST': host,
         'PORT': port,
         'CONN_MAX_AGE': conn_max_age,
-        'CONN_HEALTH_CHECKS': True,
+        'CONN_HEALTH_CHECKS': DB_CONN_HEALTH_CHECKS,
+        # Required for transaction-mode pooling: named server-side cursors do not
+        # survive a pooler that hands you a different backend per transaction.
         'DISABLE_SERVER_SIDE_CURSORS': True,
         'OPTIONS': {
             'sslmode': sslmode,
@@ -240,10 +294,43 @@ def _parse_database_url(database_url: str) -> dict:
         },
     }
 
-# Supabase pooler notes:
-# - If you use the Supabase pooler host (contains "pooler.supabase.com"), you MUST avoid long-lived connections.
-#   Session mode poolers have a small pool_size; persistent Django connections can exhaust it quickly.
-# - If possible, prefer Supabase pooler in TRANSACTION mode (often port 6543 in Supabase UI), and keep CONN_MAX_AGE=0.
+# Supabase pooler notes — CONN_MAX_AGE is mode-dependent, and the two modes have
+# opposite failure modes. Read this before changing DB_CONN_MAX_AGE.
+#
+# SESSION mode (port 5432): the pooler pins one real Postgres backend to your
+#   client connection for its whole life. A persistent Django connection
+#   therefore holds a backend hostage for CONN_MAX_AGE seconds while doing
+#   nothing. The session pool is small and its size is compute-tier dependent —
+#   read the real number off the Supabase dashboard rather than assuming a
+#   default — so instances x gunicorn_workers can blow past it, after which
+#   every further connect fails with "MaxClientsInSessionMode: max clients
+#   reached". In session mode CONN_MAX_AGE=0 is the safe setting.
+#
+# TRANSACTION mode (port 6543): the pooler only borrows a real backend for the
+#   duration of each transaction. A persistent Django connection consumes a
+#   cheap *client* slot, not a Postgres backend, so CONN_MAX_AGE > 0 is safe and
+#   is the whole reason to use this mode from a serverless runtime. The budget
+#   you are spending is max_client_conn, and the cost is
+#   (instances x gunicorn workers x threads-per-worker) client slots held for
+#   CONN_MAX_AGE seconds regardless of traffic.
+#
+# The deployed service runs DB_POOLER_MODE=transaction on :6543 with
+# DB_CONN_MAX_AGE=600 — a correct pairing. What makes persistent connections
+# worth this much here is distance: the service is in asia-south1 and the pooler
+# is in ap-southeast-2, ~230ms apart. Measured 2026-09-22 with 40 sequential
+# requests to /health/ (which calls connection.ensure_connection() and nothing
+# else): exactly 4 of them — at positions 1, 4, 11 and 23 — took ~1500ms of
+# server time, and the other 36 took 39-71ms. Four, because entrypoint.sh runs
+# `--workers 4` and each gunicorn worker process holds its own connection;
+# containerConcurrency=1 means only one worker can warm per request. After all
+# four were warm, no request paid it again. So connection setup is ~1450ms
+# (roughly 6 round trips of TCP + TLS + SCRAM) and CONN_MAX_AGE=600 is
+# demonstrably working. Dropping it to 0 would put that ~1450ms on every single
+# request — this is the 113x-style regression, not a tuning knob.
+#
+# Note the defaults below are deliberately conservative (0 for any pooler host)
+# because they have to be safe for someone who has not established their mode.
+# DB_CONN_MAX_AGE overrides them and the deployment sets it.
 USING_SUPABASE_POOLER = 'pooler.supabase.com' in (DB_HOST or '')
 DEFAULT_CONN_MAX_AGE = 0 if USING_SUPABASE_POOLER else 60
 
@@ -263,10 +350,15 @@ DATABASES = {
         'PASSWORD': os.getenv('DB_PASSWORD', ''),
         'HOST': DB_HOST,
         'PORT': DB_PORT,
-        # For Supabase pooler: keep this at 0 to avoid "max clients reached".
+        # See the mode-dependent commentary above: 0 is only the right default in
+        # SESSION mode. Under the transaction pooler the deployment sets 600.
         'CONN_MAX_AGE': int(os.getenv('DB_CONN_MAX_AGE', str(DEFAULT_CONN_MAX_AGE))),
-        # Recommended for pgbouncer/poolers.
-        'CONN_HEALTH_CHECKS': True,
+        # One `SELECT 1` per request on a reused persistent connection.
+        # Costs a full RTT (~230ms on the deployed topology); see
+        # DB_CONN_HEALTH_CHECKS above for the trade-off before turning it off.
+        'CONN_HEALTH_CHECKS': DB_CONN_HEALTH_CHECKS,
+        # Required for transaction-mode pooling: named server-side cursors do not
+        # survive a pooler that hands you a different backend per transaction.
         'DISABLE_SERVER_SIDE_CURSORS': True,
         'OPTIONS': {
             'sslmode': os.getenv('DB_SSLMODE', 'require'),
@@ -289,6 +381,35 @@ DATABASES = {
         },
     }
 }
+
+# Guard rail for the one combination that can take the service down.
+#
+# SESSION mode pins a real Postgres backend for the life of each client
+# connection, and Supabase's session pool is small. Persistent Django
+# connections in that mode consume the pool and every later connect fails with
+# "MaxClientsInSessionMode: max clients reached" — a hard outage, not a slowdown.
+# It is easy to arrive at by accident: set DB_POOLER_MODE=session to pick the
+# 5432 port while DB_CONN_MAX_AGE is still carrying a value tuned for
+# transaction mode. Warn loudly rather than fail, because a small pool may still
+# be adequate for a single instance and this must not break local development.
+if USING_SUPABASE_POOLER and DB_POOLER_MODE == 'session':
+    _session_conn_max_age = int(os.getenv('DB_CONN_MAX_AGE', str(DEFAULT_CONN_MAX_AGE)))
+    if _session_conn_max_age > 0:
+        import warnings
+
+        warnings.warn(
+            'DB_POOLER_MODE=session with DB_CONN_MAX_AGE=%s: each worker will hold a '
+            'Supabase session-pool slot for %ss whether or not it is serving traffic. '
+            'Budget is (instances x gunicorn workers x threads) against the session '
+            'pool_size shown on the Supabase dashboard; exceeding it fails every new '
+            'connection with MaxClientsInSessionMode. Use the transaction pooler '
+            '(DB_POOLER_MODE=transaction, port %s) for persistent connections, or set '
+            'DB_CONN_MAX_AGE=0.' % (
+                _session_conn_max_age, _session_conn_max_age, DB_POOLER_TRANSACTION_PORT,
+            ),
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
 USE_REMOTE_DB = os.getenv('USE_REMOTE_DB', '').strip().lower() in ('1', 'true', 'yes', 'y', 'on')
 USE_LOCAL_SQLITE = not USE_REMOTE_DB
@@ -581,29 +702,125 @@ if _csrf_trusted:
 # Use in staging/load-test runs, not as a permanent production default.
 DB_SLOW_QUERY_MS = int(os.getenv('DB_SLOW_QUERY_MS', '0') or '0')
 
-REDIS_URL = (os.getenv('REDIS_URL', '') or os.getenv('CACHE_REDIS_URL', '')).strip()
+def _cache_file_dir() -> str:
+    """Absolute directory for FileBasedCache.
+
+    Django's `caches.W003` check rejects a relative LOCATION. '/tmp/clm-cache'
+    is already absolute on the Cloud Run container and resolves to itself there;
+    this only changes the value on a developer machine where '/tmp' is not a
+    root path (Windows), so `manage.py check` is clean everywhere.
+    """
+    return os.path.abspath(os.getenv('CACHE_FILE_DIR', '/tmp/clm-cache'))
+
+
+def _resolve_redis_url() -> str:
+    """Find a Redis DSN across the spellings this project has used.
+
+    `REDDIS_URL` (two D's) exists in at least one .env and was never read by
+    anything, and its value there is a shell command
+    (`redis-cli -u redis://...`) rather than a DSN. Accept both spellings and
+    unwrap a `redis-cli [-u] <url>` prefix so a cache that someone believed was
+    configured is either actually used or visibly absent — not silently ignored.
+    """
+    for name in ('REDIS_URL', 'CACHE_REDIS_URL', 'REDDIS_URL'):
+        raw = (os.getenv(name, '') or '').strip().strip('"').strip("'")
+        if not raw:
+            continue
+        if raw.startswith('redis-cli'):
+            for tok in raw.split():
+                if tok.startswith(('redis://', 'rediss://', 'unix://')):
+                    raw = tok
+                    break
+            else:
+                continue
+        if raw.startswith(('redis://', 'rediss://', 'unix://')):
+            return raw
+    return ''
+
+
+REDIS_URL = _resolve_redis_url()
 # Prefer in-memory cache during local DEBUG runs unless explicitly overridden.
 CACHE_BACKEND = (os.getenv('CACHE_BACKEND', 'locmem' if DEBUG else 'redis') or '').strip().lower()
 
+# The test suite must never depend on a cache that outlives the process or is
+# shared with another run. This is what already happens today (DEBUG=True in the
+# local .env resolves CACHE_BACKEND to 'locmem'); pinning it makes the test path
+# independent of whatever DEBUG/CACHE_BACKEND happen to be set to.
+if any(arg == 'test' for arg in sys.argv):
+    CACHE_BACKEND = 'locmem'
+
 if CACHE_BACKEND == 'redis' and REDIS_URL:
+    # Timeouts are load-bearing, not tuning. Every caller in this codebase wraps
+    # cache.get() in `try/except` and treats a failure as a miss, but a *hung*
+    # socket never raises: with redis-py's defaults (no socket timeout) an
+    # unreachable or blackholed Redis makes each cache.get() block until the OS
+    # gives up, turning the cache into a latency amplifier instead of a fallback.
+    # A cache lookup that cannot beat the ~230ms database round trip it exists to
+    # avoid is worthless, so fail fast and let the caller's except branch run.
+    _redis_connect_timeout = float(os.getenv('CACHE_REDIS_CONNECT_TIMEOUT', '1.0'))
+    _redis_socket_timeout = float(os.getenv('CACHE_REDIS_SOCKET_TIMEOUT', '1.0'))
     CACHES = {
         'default': {
             'BACKEND': 'django.core.cache.backends.redis.RedisCache',
             'LOCATION': REDIS_URL,
             'TIMEOUT': int(os.getenv('CACHE_DEFAULT_TIMEOUT', '300')),
+            # A shared Redis is shared with every other environment pointed at
+            # it. KEY_PREFIX keeps staging from serving production's cached
+            # tenant payloads, and VERSION gives a way to invalidate the whole
+            # namespace on a deploy that changes a payload shape.
+            'KEY_PREFIX': os.getenv('CACHE_KEY_PREFIX', 'clm').strip(),
+            'VERSION': int(os.getenv('CACHE_VERSION', '1')),
+            'OPTIONS': {
+                # Passed through to redis.ConnectionPool.from_url().
+                'socket_connect_timeout': _redis_connect_timeout,
+                'socket_timeout': _redis_socket_timeout,
+                'socket_keepalive': True,
+                # Re-validate a pooled connection that has been idle; managed
+                # Redis providers drop idle clients.
+                'health_check_interval': int(os.getenv('CACHE_REDIS_HEALTH_CHECK_INTERVAL', '30')),
+            },
         }
     }
-elif CACHE_BACKEND == 'filebased':
-    # Shared across gunicorn worker processes within one container.
-    #
-    # LocMemCache below is per-process, so with `--workers 4` a value cached by
-    # one worker is invisible to the other three and most requests still pay
-    # full price. On Cloud Run the default location is a tmpfs (RAM-backed), so
-    # this is a shared in-memory cache rather than real disk I/O.
+elif CACHE_BACKEND == 'redis' and not REDIS_URL:
+    # Asked for Redis, no DSN resolved. Falling through to LocMemCache here
+    # would give a per-process cache that looks like it works in dev and then
+    # quietly does nothing useful behind 4 gunicorn workers. Use the file cache,
+    # which is at least shared across the workers of one container.
     CACHES = {
         'default': {
             'BACKEND': 'django.core.cache.backends.filebased.FileBasedCache',
-            'LOCATION': os.getenv('CACHE_FILE_DIR', '/tmp/clm-cache'),
+            'LOCATION': _cache_file_dir(),
+            'TIMEOUT': int(os.getenv('CACHE_DEFAULT_TIMEOUT', '300')),
+            'OPTIONS': {'MAX_ENTRIES': int(os.getenv('CACHE_MAX_ENTRIES', '1000'))},
+        }
+    }
+elif CACHE_BACKEND == 'filebased':
+    # Shared across the gunicorn worker processes of ONE container, and nothing
+    # wider. On Cloud Run the default location is a tmpfs (RAM-backed), so this
+    # is a shared in-memory cache rather than real disk I/O.
+    #
+    # What it buys, honestly, on the current deployment (containerConcurrency=1,
+    # minScale=1, maxScale=10, 4 gunicorn workers):
+    #  - Within one instance it works, and it is strictly better than LocMemCache
+    #    below, which is per-process: with `--workers 4` a LocMem value cached by
+    #    one worker is invisible to the other three. The observed
+    #    /api/v1/approvals/ pattern of 3.58s -> 0.58s -> 0.58s is this cache
+    #    doing its job across workers.
+    #  - Across instances it does nothing. Each of up to 10 instances keeps its
+    #    own copy, so a 5-minute TTL is recomputed up to 10 times per period, and
+    #    every scale-down throws its entries away. Worst-case miss rate rises
+    #    with the instance count exactly when load is highest.
+    #  - It cannot be invalidated. A write on instance A leaves instance B
+    #    serving a stale dashboard for the rest of the TTL, with no way to purge.
+    #
+    # It earns its keep as a floor, but a single shared Redis in the SERVICE's
+    # own region turns a ~230ms cross-region database round trip into a ~2ms
+    # local one, makes the hit rate independent of instance count, and makes
+    # invalidation possible. Set CACHE_BACKEND=redis + REDIS_URL to switch.
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.filebased.FileBasedCache',
+            'LOCATION': _cache_file_dir(),
             'TIMEOUT': int(os.getenv('CACHE_DEFAULT_TIMEOUT', '300')),
             'OPTIONS': {'MAX_ENTRIES': int(os.getenv('CACHE_MAX_ENTRIES', '1000'))},
         }
