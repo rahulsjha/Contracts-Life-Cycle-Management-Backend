@@ -3,11 +3,10 @@ import os
 import re
 import uuid
 
-from django.conf import settings
 from django.db.models import Q
 from django.db.models.functions import Length, Substr
 from django.utils import timezone
-from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework import status
 from rest_framework.views import APIView
@@ -116,29 +115,90 @@ def _paginate(request, qs, *, default_page_size: int = 50, max_page_size: int = 
     return page, page_size, total, items
 
 
+def _request_tenant_uuid(request) -> uuid.UUID | None:
+    """The caller's tenant as a UUID, or None when the token carries no usable one.
+
+    `authentication.jwt_auth.JWTClaimsUser.tenant_id` is lifted straight off the
+    JWT `tenant_id` claim without validation, so it can be absent, empty, or a
+    string that is not a UUID at all. Any of those must degrade to "global
+    templates only" - never to "every tenant's templates", and never to a 500
+    from Django trying to coerce a bad value into a UUIDField lookup.
+    """
+    user = getattr(request, 'user', None)
+    if not getattr(user, 'is_authenticated', False):
+        return None
+
+    raw = getattr(user, 'tenant_id', None)
+    if not raw:
+        return None
+
+    try:
+        return uuid.UUID(str(raw))
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def _is_template_visible_to(tmpl: TemplateFile | None, tenant_uuid: uuid.UUID | None) -> bool:
+    """Row-level form of the `_template_queryset_for_request` filter."""
+    if tmpl is None:
+        return False
+    if tmpl.tenant_id is None:
+        return True
+    return tenant_uuid is not None and tmpl.tenant_id == tenant_uuid
+
+
 def _template_queryset_for_request(request):
     """Templates visible to the current request.
 
-    Backward-compatible behavior: the legacy filesystem endpoints were public and
-    returned all templates regardless of authentication, so we keep the DB-backed
-    equivalents consistent.
+    Tenant isolation. A caller sees exactly two things and nothing else:
+
+    * the shared/system library - rows with `tenant_id IS NULL`, which
+      `contracts.models.TemplateFile.tenant_id` documents as "global" and which
+      in practice is the seed library imported from `BASE_DIR/templates` by
+      `manage.py import_template_files`;
+    * templates owned by the caller's own tenant.
+
+    Another tenant's private templates are never returned. This is the rule the
+    rest of the codebase already applies to this table - see
+    `contracts.utils.template_files_db.get_template_for_tenant`,
+    `contracts.firma_views._read_template_file_signature_config`, the
+    `template_files` tile in `authentication.dashboard_views`, and the
+    "Global templates are treated as non-deletable unless you are the creator"
+    check in `TemplateFileDeleteView` below. These read endpoints were the last
+    place still returning `.all()`.
+
+    Every view that calls this now requires authentication, so `request.user` is
+    always a real caller; a token with a missing or malformed `tenant_id` claim
+    still degrades safely to the global library only.
     """
-    return TemplateFile.objects.all()
+    qs = TemplateFile.objects.all()
+
+    tenant_uuid = _request_tenant_uuid(request)
+    if tenant_uuid is None:
+        return qs.filter(tenant_id__isnull=True)
+
+    return qs.filter(Q(tenant_id__isnull=True) | Q(tenant_id=tenant_uuid))
 
 
 def _get_visible_template(request, filename: str) -> tuple[str, TemplateFile | None]:
     safe = _sanitize_filename(filename)
+    tenant_uuid = _request_tenant_uuid(request)
+
     tmpl = _template_queryset_for_request(request).filter(filename=safe).first()
     if not tmpl:
         # Transitional compatibility: auto-import from filesystem if present.
         try:
-            tenant_id = None
-            user = getattr(request, 'user', None)
-            if getattr(user, 'is_authenticated', False):
-                tenant_id = getattr(user, 'tenant_id', None)
-            tmpl = get_or_import_template_from_filesystem(filename=safe, tenant_id=tenant_id)
+            tmpl = get_or_import_template_from_filesystem(filename=safe, tenant_id=tenant_uuid)
         except Exception:
             tmpl = None
+
+        # `TemplateFile.filename` is globally unique, so the import helper's
+        # `get_or_create(filename=...)` can hand back a row owned by a different
+        # tenant whenever that filename also happens to exist on disk. Re-apply
+        # the visibility rule to whatever came back.
+        if not _is_template_visible_to(tmpl, tenant_uuid):
+            tmpl = None
+
     return safe, tmpl
 
 
@@ -183,34 +243,30 @@ def _sanitize_filename(name: str) -> str:
 class TemplateFilesView(APIView):
     """DB-backed templates.
 
-    GET  /api/v1/templates/files/  -> list templates from DB
-    POST /api/v1/templates/files/  -> create a new text template in DB (auth required)
+    GET  /api/v1/templates/files/  -> list templates visible to the caller's tenant
+    POST /api/v1/templates/files/  -> create a new text template in DB
+
+    Authentication is required for both. This endpoint used to be AllowAny "for
+    legacy filesystem compatibility", which let any anonymous caller read every
+    tenant's template list.
     """
 
-    def get_permissions(self):
-        if self.request.method == "POST":
-            return [IsAuthenticated()]
-        return [AllowAny()]
+    permission_classes = [IsAuthenticated]
 
     def get(self, request):
         qs = _template_queryset_for_request(request).defer('content', 'signature_fields_config', 'meta').order_by('-updated_at')
 
-        # Transitional compatibility: if DB is empty, import legacy filesystem templates.
-        if not qs.exists():
-            try:
-                tenant_id = None
-                if getattr(request.user, 'is_authenticated', False):
-                    tenant_id = getattr(request.user, 'tenant_id', None)
-
-                fs_dir = os.path.join(settings.BASE_DIR, 'templates')
-                if os.path.isdir(fs_dir):
-                    for fn in os.listdir(fs_dir):
-                        if isinstance(fn, str) and fn.lower().endswith('.txt'):
-                            get_or_import_template_from_filesystem(filename=fn, tenant_id=tenant_id)
-
-                qs = _template_queryset_for_request(request).defer('content', 'signature_fields_config', 'meta').order_by('-updated_at')
-            except Exception:
-                pass
+        # There used to be a `qs.exists()` probe here that, on an empty result,
+        # imported the legacy `BASE_DIR/templates` .txt files into the DB. That
+        # cost an extra pooler round trip (~230ms) on *every* request forever to
+        # serve a one-time migration, and it made the endpoint do filesystem
+        # writes during a GET. The seeding job it duplicated is available offline
+        # and idempotently as:
+        #
+        #     python manage.py import_template_files [--overwrite]
+        #
+        # (`contracts/management/commands/import_template_files.py`). Run that
+        # once against a fresh environment instead.
 
         # Keep the list endpoint fast: don't auto-index here.
         # Indexing is done on create/update and on-demand.
@@ -312,7 +368,12 @@ class TemplateFilesView(APIView):
 
 
 class TemplateMyFilesView(APIView):
-    """GET /api/v1/templates/files/mine/ -> templates created by the authenticated user."""
+    """GET /api/v1/templates/files/mine/ -> templates created by the authenticated user.
+
+    Already authenticated; it now also runs through the tenant-scoped queryset,
+    so a template created by a user who has since been moved to another tenant
+    cannot surface here on the strength of `created_by_*` alone.
+    """
 
     permission_classes = [IsAuthenticated]
 
@@ -364,9 +425,14 @@ class TemplateMyFilesView(APIView):
 
 
 class TemplateFileContentView(APIView):
-    """GET /api/v1/templates/files/content/<filename>/ -> exact raw .txt content."""
+    """GET /api/v1/templates/files/content/<filename>/ -> exact raw .txt content.
 
-    permission_classes = [AllowAny]
+    Authentication is required, and the lookup is tenant-scoped. This endpoint
+    used to be AllowAny, which served any tenant's full template body to an
+    anonymous caller.
+    """
+
+    permission_classes = [IsAuthenticated]
 
     def get(self, request, filename: str):
         safe, tmpl = _get_visible_template(request, filename)
@@ -770,9 +836,14 @@ def _schema_for_contract_type(contract_type: str) -> list[dict]:
 
 
 class TemplateFileSchemaView(APIView):
-    """GET /api/v1/templates/files/schema/<filename>/ -> required fields + clause/constraint UI metadata."""
+    """GET /api/v1/templates/files/schema/<filename>/ -> required fields + clause/constraint UI metadata.
 
-    permission_classes = [AllowAny]
+    Authentication is required, and the lookup is tenant-scoped. This endpoint
+    used to be AllowAny; the placeholder list it returns is derived from the
+    template body, so it leaked the shape of every tenant's templates.
+    """
+
+    permission_classes = [IsAuthenticated]
 
     def get(self, request, filename: str):
         safe, tmpl = _get_visible_template(request, filename)

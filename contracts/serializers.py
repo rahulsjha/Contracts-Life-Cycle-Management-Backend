@@ -65,6 +65,28 @@ def resolve_owner_names(created_by_values) -> dict:
 OWNER_ANNOTATION_ALIASES = ('_owner_first_name', '_owner_last_name', '_owner_email')
 
 
+# Every concrete `ContractVersion` column except the `contract` FK, which the
+# detail serializer already knows (it is the contract being serialized).
+# `ContractViewSet._detail_payload_queryset()` annotates each of these as
+# `_latest_version_<field>` so `get_latest_version` costs no extra query.
+# `_latest_version_id` is NULL exactly when the contract has no versions.
+LATEST_VERSION_FIELDS = (
+    'id',
+    'version_number',
+    'r2_key',
+    'template_id',
+    'template_version',
+    'change_summary',
+    'created_by',
+    'created_at',
+    'file_size',
+    'file_hash',
+)
+LATEST_VERSION_ANNOTATION_ALIASES = tuple(
+    f'_latest_version_{field}' for field in LATEST_VERSION_FIELDS
+)
+
+
 def owner_names_from_annotations(items):
     """Build `{str(user_id): display_name}` from rows already carrying the owner columns.
 
@@ -131,7 +153,23 @@ class OwnerNameMixin:
             # Batched list path: absent id means "no resolvable name".
             return cached.get(key, '')
 
-        # Single-object path (detail views). One query, one row.
+        # Single-object path. If the view annotated the owner columns onto the
+        # row (see `ContractViewSet._detail_payload_queryset`), the name already
+        # came back with the object and costs nothing. A pooler round trip is
+        # ~230ms while the statement itself is ~0.1ms, so the win here is one
+        # fewer statement, not a cheaper one.
+        #
+        # This is the same correlated-subquery trick the list endpoint already
+        # uses; `owner_names_from_annotations` is the many-rows counterpart.
+        if all(hasattr(obj, alias) for alias in OWNER_ANNOTATION_ALIASES):
+            return _display_name_from_user_row({
+                'first_name': obj._owner_first_name,
+                'last_name': obj._owner_last_name,
+                'email': obj._owner_email,
+            })
+
+        # Unannotated single object (e.g. a serializer called directly in a
+        # test, or a view that has not opted in). One query, one row.
         return resolve_owner_names([key]).get(key, '')
 
 
@@ -291,6 +329,27 @@ class ContractDetailSerializer(OwnerNameMixin, serializers.ModelSerializer):
         read_only_fields = ['id', 'tenant_id', 'created_by', 'created_at', 'updated_at']
     
     def get_latest_version(self, obj):
+        # Preferred path: the view annotated the latest version's columns onto
+        # the contract row with correlated subqueries (see
+        # `ContractViewSet._detail_payload_queryset`), so the whole detail
+        # response is one statement. The annotated values are fed back through
+        # an unsaved `ContractVersion` so `ContractVersionSerializer` renders
+        # exactly the same shape and formatting as the fetched-object path -
+        # nothing is hand-formatted here.
+        if hasattr(obj, LATEST_VERSION_ANNOTATION_ALIASES[0]):
+            if getattr(obj, LATEST_VERSION_ANNOTATION_ALIASES[0]) is None:
+                # No versions exist for this contract.
+                return None
+            latest = ContractVersion(
+                contract_id=obj.id,
+                **{
+                    field: getattr(obj, f'_latest_version_{field}')
+                    for field in LATEST_VERSION_FIELDS
+                },
+            )
+            return ContractVersionSerializer(latest).data
+
+        # Unannotated fallback: one extra query.
         try:
             latest = obj.versions.latest('version_number')
             return ContractVersionSerializer(latest).data

@@ -2,6 +2,7 @@
 Template Management Endpoints
 Provides detailed information about contract templates and their structure
 """
+from django.db.models import Q
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
@@ -16,6 +17,47 @@ from .template_definitions import (
 from .models import ContractTemplate, TemplateFile
 from .serializers import ContractTemplateSerializer
 import uuid
+
+
+def _request_tenant_uuid(request):
+    """The caller's tenant as a UUID, or None when the token carries no usable one.
+
+    `authentication.jwt_auth.JWTClaimsUser.tenant_id` is lifted straight off the
+    JWT `tenant_id` claim without validation, so it can be absent, empty, or a
+    string that is not a UUID. Any of those must degrade to "global templates
+    only" - never to "every tenant's templates", and never to a 500 from Django
+    coercing a bad value into a UUIDField lookup.
+
+    This mirrors the rule `contracts.template_file_views` applies to the same
+    table; it is duplicated rather than imported to keep this module free of a
+    dependency on that module's private helpers.
+    """
+    user = getattr(request, 'user', None)
+    if not getattr(user, 'is_authenticated', False):
+        return None
+
+    raw = getattr(user, 'tenant_id', None)
+    if not raw:
+        return None
+
+    try:
+        return uuid.UUID(str(raw))
+    except (TypeError, ValueError):
+        return None
+
+
+def _visible_template_files(request):
+    """`TemplateFile` rows the caller may read: the global library plus its own.
+
+    Rows with `tenant_id IS NULL` are the shared/system library (see
+    `contracts.models.TemplateFile.tenant_id`). Another tenant's private
+    templates are never returned.
+    """
+    qs = TemplateFile.objects.all()
+    tenant_uuid = _request_tenant_uuid(request)
+    if tenant_uuid is None:
+        return qs.filter(tenant_id__isnull=True)
+    return qs.filter(Q(tenant_id__isnull=True) | Q(tenant_id=tenant_uuid))
 
 
 class TemplateTypesView(APIView):
@@ -36,8 +78,13 @@ class TemplateTypesView(APIView):
         ...
     }
     """
-    permission_classes = []
-    
+    # Authentication required. This used to be an empty permission list, i.e. an
+    # explicit opt-out of the project-wide IsAuthenticated default in
+    # REST_FRAMEWORK['DEFAULT_PERMISSION_CLASSES']. The payload is the product's
+    # template catalogue - mandatory clauses, business rules and sample data -
+    # and nothing anonymous consumes it.
+    permission_classes = [IsAuthenticated]
+
     def get(self, request):
         all_types = get_all_template_types()
         
@@ -65,8 +112,9 @@ class TemplateTypeSummaryView(APIView):
         ...
     }
     """
-    permission_classes = []
-    
+    # Authentication required; same catalogue as TemplateTypesView, abridged.
+    permission_classes = [IsAuthenticated]
+
     def get(self, request):
         """Get summary of all template types"""
         summary = get_template_summary()
@@ -105,8 +153,9 @@ class TemplateTypeDetailView(APIView):
         "sample_data": {...}
     }
     """
-    permission_classes = []
-    
+    # Authentication required; one entry of the same catalogue.
+    permission_classes = [IsAuthenticated]
+
     def get(self, request, template_type):
         """Get detailed information about a template type"""
         template = get_template_type(template_type)
@@ -172,9 +221,23 @@ class TemplateFileView(APIView):
     """
     GET /api/v1/templates/files/{template_type}/
     Get the actual template file content for viewing/downloading
+
+    Authentication is required, and the lookup is tenant-scoped. This endpoint
+    used to be an empty permission list, which served full contract template
+    bodies to an anonymous caller. The hard-coded `template_files` map below
+    happens to name only global (tenant_id IS NULL) rows today, so nothing
+    tenant-owned had leaked - but the map was the only thing holding that line,
+    and a future entry pointing at a tenant-owned filename would have handed it
+    to the internet. The scoping below makes that structural instead.
+
+    It has no live caller: `getTemplateFile` in the frontends' api-client.ts is
+    defined (with `auth: false`) but never called, and `TemplatesPageNew.tsx`,
+    its only would-be consumer, is never imported or rendered in any of the
+    three frontend lineages. It is a candidate for deletion along with its
+    `urls.py` route; requiring auth is the reversible half of that.
     """
-    permission_classes = []
-    
+    permission_classes = [IsAuthenticated]
+
     def get(self, request, template_type):
         """Get template file content"""
         import os
@@ -198,9 +261,12 @@ class TemplateFileView(APIView):
         
         template_path = os.path.join(settings.BASE_DIR, 'templates', filename)
 
-        # Prefer DB-backed templates.
+        # Prefer DB-backed templates. `TemplateFile.filename` is globally
+        # unique, so an unscoped `.first()` here would return whichever tenant
+        # happened to own that filename; restrict it to rows this caller may
+        # see (global library + own tenant).
         try:
-            tmpl = TemplateFile.objects.filter(filename=filename).first()
+            tmpl = _visible_template_files(request).filter(filename=filename).first()
             if tmpl:
                 content = tmpl.content or ''
                 return Response({

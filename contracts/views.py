@@ -58,7 +58,8 @@ from .serializers import (
     ESignatureContractSerializer, SignerSerializer, SigningAuditLogSerializer,
     FormFieldSubmissionSerializer, ClauseSelectionSerializer,
     ConstraintDefinitionSerializer, ContractPreviewRequestSerializer,
-    ContractEditAfterPreviewSerializer, FinalizedContractSerializer
+    ContractEditAfterPreviewSerializer, FinalizedContractSerializer,
+    LATEST_VERSION_FIELDS, LATEST_VERSION_ANNOTATION_ALIASES,
 )
 from .services import (
     ContractGenerator, RuleEngine,
@@ -1405,6 +1406,108 @@ class ContractViewSet(viewsets.ModelViewSet):
             return 'MSA'
         return 'SERVICE_AGREEMENT'
     
+    # `metadata` minus the three keys that can each hold a whole rendered
+    # document. Used everywhere a contract row is serialized without its
+    # editor content.
+    _STRIPPED_METADATA_SQL = "(metadata - 'rendered_html' - 'rendered_text' - 'raw_text')"
+
+    @staticmethod
+    def _annotate_owner_columns(qs):
+        """Fold the owner's name columns into the row's own SELECT.
+
+        `Contract.created_by` is a bare UUID with no FK, so there is nothing to
+        `select_related`; resolving the owner used to be a second round trip.
+        Each subquery is a primary-key lookup on `clm_users` and only adds
+        columns to the SELECT list - the WHERE clause, and therefore any
+        tenant/approver scoping, is unchanged.
+
+        Both `OwnerNameListSerializer` (many rows) and `OwnerNameMixin` (one
+        row) fall back to the batched query when these aliases are absent, so
+        callers that skip this helper still work.
+        """
+        from authentication.models import User as _OwnerUser
+
+        _owner = _OwnerUser.objects.filter(user_id=OuterRef('created_by'))
+        return qs.annotate(
+            _owner_first_name=Subquery(_owner.values('first_name')[:1]),
+            _owner_last_name=Subquery(_owner.values('last_name')[:1]),
+            _owner_email=Subquery(_owner.values('email')[:1]),
+        )
+
+    def _list_payload_queryset(self, qs):
+        """Shape `qs` for `ContractListSerializer`: small columns, owner folded in.
+
+        Defers every large/binary column the list payload does not render -
+        notably `signed_pdf` (a BinaryField) and `metadata` (which routinely
+        holds a rendered document) - so Postgres never puts them on the wire.
+        """
+        return (
+            self._annotate_owner_columns(qs)
+            .defer(
+                'signed_pdf',
+                'metadata',
+                'clauses',
+                'form_inputs',
+                'user_instructions',
+                'approval_chain',
+                'current_approvers',
+                'signed',
+                'description',
+                'document_r2_key',
+            )
+            .order_by('-updated_at')
+        )
+
+    def _detail_payload_queryset(self, qs=None):
+        """Shape a queryset so `ContractDetailSerializer` needs no follow-up query.
+
+        A `ContractDetailSerializer` payload is three pieces of data that used
+        to cost three statements: the contract row, the owner's display name
+        (`resolve_owner_names`), and the newest `ContractVersion`
+        (`obj.versions.latest(...)`). Both of the extra two are single-row
+        lookups on an indexed column, so folding them in as correlated
+        subqueries costs the database essentially nothing while removing two
+        pooler round trips at ~230ms each - the statements were never the
+        expensive part.
+
+        `metadata` is deferred and replaced by `_metadata_stripped`, which is
+        the same JSON minus the keys that can hold a whole document, so the
+        blob is dropped server-side instead of being fetched and discarded.
+        """
+        qs = self.get_queryset() if qs is None else qs
+
+        _latest = ContractVersion.objects.filter(
+            contract=OuterRef('pk')
+        ).order_by('-version_number')
+
+        latest_annotations = {
+            alias: Subquery(_latest.values(field)[:1])
+            for alias, field in zip(
+                LATEST_VERSION_ANNOTATION_ALIASES, LATEST_VERSION_FIELDS
+            )
+        }
+
+        return (
+            self._annotate_owner_columns(qs)
+            .defer('metadata')
+            .annotate(
+                _metadata_stripped=RawSQL(self._STRIPPED_METADATA_SQL, []),
+                **latest_annotations,
+            )
+        )
+
+    def _contract_detail_response(self, qs):
+        """The standard lightweight `ContractDetailSerializer` payload for `qs`.
+
+        One statement, no editor blobs. Every `/content/` PATCH exit returns
+        through here so the three of them cannot drift apart again - one of
+        them used to reference a name that was only bound on the GET branch.
+        """
+        contract_obj = self._detail_payload_queryset(qs).first()
+        if not contract_obj:
+            return Response({'error': 'Not found'}, status=status.HTTP_404_NOT_FOUND)
+        return Response(ContractDetailSerializer(contract_obj).data, status=status.HTTP_200_OK)
+
     def get_queryset(self):
         tenant_id = self.request.user.tenant_id
         if not tenant_id:
@@ -1427,45 +1530,14 @@ class ContractViewSet(viewsets.ModelViewSet):
         # Contract list endpoints should be fast and small. Defer large/binary columns
         # so Postgres/Django don't pull them over the wire.
         if getattr(self, 'action', None) == 'list':
-            # `Contract.created_by` is a bare UUID with no FK, so there is
-            # nothing to `select_related`. Resolving it used to be a second
-            # round trip (one batched `clm_users` query per response); pulling
-            # the three name columns in as correlated subqueries makes it part
-            # of the page query instead. Each subquery is a primary-key lookup
-            # on `clm_users` for at most `page_size` rows, and it only adds
-            # columns to the SELECT list - the WHERE clause, and therefore the
-            # tenant/approver scoping above, is unchanged.
-            #
-            # `OwnerNameListSerializer` falls back to the batched query when
-            # these aliases are absent, so the detail path is untouched.
-            #
-            # Trade-off: `resolve_owner_names` swallowed failures so a broken
-            # user table degraded to blank names. Folding the columns into the
-            # page query means a broken `clm_users` fails the list instead. It
-            # is the same Postgres database on the same connection, so such a
-            # failure already fails the contracts query itself.
-            from authentication.models import User as _OwnerUser
-            _owner = _OwnerUser.objects.filter(user_id=OuterRef('created_by'))
-            qs = qs.annotate(
-                _owner_first_name=Subquery(_owner.values('first_name')[:1]),
-                _owner_last_name=Subquery(_owner.values('last_name')[:1]),
-                _owner_email=Subquery(_owner.values('email')[:1]),
-            )
-            return (
-                qs.defer(
-                    'signed_pdf',
-                    'metadata',
-                    'clauses',
-                    'form_inputs',
-                    'user_instructions',
-                    'approval_chain',
-                    'current_approvers',
-                    'signed',
-                    'description',
-                    'document_r2_key',
-                )
-                .order_by('-updated_at')
-            )
+            # Trade-off carried over from when the owner subqueries were
+            # inlined here: `resolve_owner_names` swallowed failures so a
+            # broken user table degraded to blank names. Folding the columns
+            # into the page query means a broken `clm_users` fails the list
+            # instead. It is the same Postgres database on the same
+            # connection, so such a failure already fails the contracts query
+            # itself. See `_list_payload_queryset`.
+            return self._list_payload_queryset(qs)
 
         # Even for detail actions, avoid pulling large/binary columns unless explicitly needed.
         return qs.defer('signed_pdf')
@@ -1872,17 +1944,9 @@ class ContractViewSet(viewsets.ModelViewSet):
     def retrieve(self, request, *args, **kwargs):
         # Avoid transferring huge JSON blobs over the wire: strip large editor fields
         # at the DB level and let the editor fetch full content from /content/.
-        qs = (
-            self.get_queryset()
-            .defer('metadata')
-            .annotate(
-                _metadata_stripped=RawSQL(
-                    "(metadata - 'rendered_html' - 'rendered_text' - 'raw_text')",
-                    [],
-                )
-            )
-        )
-        instance = get_object_or_404(qs, id=kwargs.get('pk'))
+        # `_detail_payload_queryset` also folds the owner name and the latest
+        # version in, so the whole response is a single statement.
+        instance = get_object_or_404(self._detail_payload_queryset(), id=kwargs.get('pk'))
         serializer = self.get_serializer(instance)
         return Response(serializer.data)
 
@@ -1926,44 +1990,32 @@ class ContractViewSet(viewsets.ModelViewSet):
             rendered_text = md.get('rendered_text') or ''
             rendered_html = md.get('rendered_html') or ''
 
-            # Best-effort: write a snapshot to R2 and compact metadata (remove large keys).
-            try:
-                key = self._editor_content_r2_key_for_contract_id(contract.id)
-                payload = {
-                    'schema': 'clm.editor_snapshot.v1',
-                    'contract_id': str(contract.id),
-                    'tenant_id': str(request.user.tenant_id),
-                    'updated_at': timezone.now().isoformat(),
-                    'client_updated_at_ms': md.get('editor_client_updated_at_ms'),
-                    'server_updated_at_ms': md.get('editor_server_updated_at_ms'),
-                    'rendered_text': rendered_text,
-                    'rendered_html': rendered_html,
-                }
-                r2 = R2StorageService()
-                r2.put_text(
-                    key,
-                    json.dumps(payload, ensure_ascii=False),
-                    content_type='application/json; charset=utf-8',
-                    metadata={
-                        'tenant_id': str(request.user.tenant_id),
-                        'contract_id': str(contract.id),
-                        'purpose': 'editor_snapshot',
-                    },
-                )
-                md['editor_r2_key'] = key
-                md['editor_r2_synced_at'] = timezone.now().isoformat()
-                md['editor_r2_sync_ok'] = True
-                md.pop('rendered_html', None)
-                # Keep only a bounded excerpt of text in DB.
-                if isinstance(rendered_text, str):
-                    md['rendered_text'] = rendered_text[:20000]
-                    md['rendered_text_truncated'] = len(rendered_text) > 20000
-                contract.metadata = md
-                contract.save(update_fields=['metadata', 'updated_at'])
-                r2_key = key
-            except Exception:
-                pass
-
+            # This branch used to PUT an R2 snapshot here and then rewrite the
+            # row: it set `editor_r2_key`, dropped `rendered_html` outright and
+            # truncated `rendered_text` to 20k. That made merely opening a
+            # legacy contract - or a crawler, a prefetch, a duplicate React
+            # mount - destroy that contract's HTML formatting, with no user
+            # action and nothing recoverable from the row afterwards. Worse, it
+            # also ran when `r2_key` was set but R2 was momentarily unreachable,
+            # re-uploading a snapshot rebuilt from the already-truncated DB text
+            # on top of the good one. A read must not mutate the document, so
+            # the write is gone from this path.
+            #
+            # Nothing depends on this GET populating `editor_r2_key`. Every
+            # consumer treats it as a preferred source with a DB-metadata
+            # fallback: `_contract_export_text` (here and in
+            # `inhouse_esign_views`), `_try_rehydrate_editor_content_from_r2`,
+            # `ai_generate_stream`, and `destroy`'s storage cleanup. Two more
+            # call sites do not read it at all - they recompute the key from
+            # `_editor_content_r2_key_for_contract_id`, which is deterministic
+            # (`<tenant>/contracts/<id>/editor/latest.json`).
+            #
+            # Populating it is therefore a write-path concern, and the write
+            # path already does it: the PATCH branch below uploads the snapshot
+            # and sets the key on every save. So the migration of a legacy row
+            # is lazy-on-first-write - the first real edit moves it to R2 - and
+            # until then the row keeps its full, correct content and this
+            # endpoint serves it verbatim, untruncated and with its HTML.
             return Response(
                 {
                     'contract_id': str(contract.id),
@@ -1980,10 +2032,7 @@ class ContractViewSet(viewsets.ModelViewSet):
         base_qs = self.get_queryset().filter(id=pk)
         row = (
             base_qs.annotate(
-                _metadata_stripped=RawSQL(
-                    "(metadata - 'rendered_html' - 'rendered_text' - 'raw_text')",
-                    [],
-                ),
+                _metadata_stripped=RawSQL(self._STRIPPED_METADATA_SQL, []),
                 existing_client_ms=Cast(KeyTextTransform('editor_client_updated_at_ms', 'metadata'), BigIntegerField()),
                 existing_r2_key=KeyTextTransform('editor_r2_key', 'metadata'),
                 existing_text_len=Coalesce(Length(KeyTextTransform('rendered_text', 'metadata')), 0),
@@ -2056,20 +2105,7 @@ class ContractViewSet(viewsets.ModelViewSet):
 
         if incoming_is_empty and existing_is_nonempty and not allow_clear:
             # Return current state without modifying.
-            # Return a lightweight contract payload.
-            contract_obj = (
-                base_qs.defer('metadata')
-                .annotate(
-                    _metadata_stripped=RawSQL(
-                        "(metadata - 'rendered_html' - 'rendered_text' - 'raw_text')",
-                        [],
-                    )
-                )
-                .first()
-            )
-            if not contract_obj:
-                return Response({'error': 'Not found'}, status=status.HTTP_404_NOT_FOUND)
-            return Response(ContractDetailSerializer(contract_obj).data, status=status.HTTP_200_OK)
+            return self._contract_detail_response(base_qs)
 
         # Guard against out-of-order autosave requests overwriting newer content.
         # Frontend sends a monotonic `client_updated_at_ms`; ignore writes older than what we have.
@@ -2090,7 +2126,22 @@ class ContractViewSet(viewsets.ModelViewSet):
 
         if incoming_client_ms is not None and existing_client_ms is not None and incoming_client_ms < existing_client_ms:
             # Stale write; return current state without modifying.
-            return Response(ContractDetailSerializer(contract).data, status=status.HTTP_200_OK)
+            #
+            # This line used to read `ContractDetailSerializer(contract)`, but
+            # `contract` is only ever bound on the GET branch above. Every
+            # stale autosave therefore raised `UnboundLocalError` and the
+            # editor got a 500 - no data was lost, but the document stayed
+            # dirty and the user was told the save had failed. Two tabs, two
+            # devices, or mild clock skew are enough to reach it.
+            #
+            # The status stays 200 deliberately: the sibling guard above (the
+            # empty-overwrite refusal) also answers 200 with the server's
+            # current state, and turning this into a 4xx would reproduce the
+            # very symptom being fixed - the editor would still report a failed
+            # save. "Your write was ignored because the server already has
+            # something newer, here is that newer state" is the contract, and
+            # the response body carries it.
+            return self._contract_detail_response(base_qs)
         # Track content hash to make it easy to detect and debug overwrites.
         try:
             h = hashlib.sha256()
@@ -2182,22 +2233,7 @@ class ContractViewSet(viewsets.ModelViewSet):
             base_qs.update(metadata=md, updated_at=timezone.now())
 
         # Return a lightweight contract payload.
-        contract_obj = (
-            base_qs.defer('metadata')
-            .annotate(
-                _metadata_stripped=RawSQL(
-                    "(metadata - 'rendered_html' - 'rendered_text' - 'raw_text')",
-                    [],
-                )
-            )
-            .first()
-        )
-        if not contract_obj:
-            return Response({'error': 'Not found'}, status=status.HTTP_404_NOT_FOUND)
-
-        return Response(ContractDetailSerializer(contract_obj).data, status=status.HTTP_200_OK)
-
-        return Response(ContractDetailSerializer(contract).data, status=status.HTTP_200_OK)
+        return self._contract_detail_response(base_qs)
 
     @action(detail=True, methods=['post'], url_path='ai/generate-stream')
     def ai_generate_stream(self, request, pk=None):
@@ -2911,6 +2947,12 @@ Relevant clause library (optional):
             pass
         return Response(payload)
     
+    # `/contracts/recent/` feeds a dashboard widget, not a browsable list.
+    # Anything past a screenful is waste, so a caller asking for more gets the
+    # ceiling rather than an error.
+    RECENT_DEFAULT_LIMIT = 10
+    RECENT_MAX_LIMIT = 100
+
     @action(detail=False, methods=['get'], url_path='recent')
     def recent(self, request):
         """
@@ -2918,25 +2960,62 @@ Relevant clause library (optional):
         Get recent contracts
         """
         tenant_id = request.user.tenant_id
-        limit = int(request.query_params.get('limit', 10))
-        
-        contracts = Contract.objects.filter(
-            tenant_id=tenant_id
-        ).order_by('-updated_at')[:limit]
-        
-        # Get user names from authentication app
-        from authentication.models import User
-        user_ids = list(set([str(c.created_by) for c in contracts]))
-        users = User.objects.filter(user_id__in=user_ids)
-        user_map = {str(u.user_id): f"{u.first_name} {u.last_name}".strip() or u.email for u in users}
-        
-        result = []
-        for contract in contracts:
-            data = ContractSerializer(contract).data
-            data['created_by_name'] = user_map.get(str(contract.created_by), 'Unknown')
-            result.append(data)
-        
-        return Response(result)
+
+        # `limit` used to be a bare `int(...)` sliced straight into the
+        # queryset, so `?limit=abc` raised ValueError and `?limit=-1` raised
+        # "Negative indexing is not supported" - both 500s from user input -
+        # while `?limit=100000` was honoured and read the whole tenant.
+        raw_limit = request.query_params.get('limit')
+        if raw_limit is None or str(raw_limit).strip() == '':
+            limit = self.RECENT_DEFAULT_LIMIT
+        else:
+            try:
+                limit = int(str(raw_limit).strip())
+            except (TypeError, ValueError):
+                return Response(
+                    {'error': 'limit must be an integer'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if limit < 1:
+                return Response(
+                    {'error': 'limit must be at least 1'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            limit = min(limit, self.RECENT_MAX_LIMIT)
+
+        # `_list_payload_queryset` defers the large columns (`signed_pdf` is a
+        # BinaryField and `metadata` routinely holds a whole rendered document)
+        # and folds the owner's name columns into the same statement. This
+        # endpoint previously used `ContractSerializer`, which selects and
+        # serializes every field: measured at 11,501 bytes for a dashboard card
+        # that renders id/title/status/created_at, 9,109 of them `metadata`.
+        #
+        # Scoping is left as it was - tenant-wide, not `get_queryset()` - on
+        # purpose. `get_queryset()` additionally restricts non-admins to their
+        # own contracts, and adopting it here would quietly change what the
+        # dashboard shows. That gap is real but it is a visibility decision,
+        # not a performance one.
+        contracts = list(
+            self._list_payload_queryset(
+                Contract.objects.filter(tenant_id=tenant_id)
+            )[:limit]
+        )
+
+        rows = ContractListSerializer(contracts, many=True).data
+
+        # `created_by_name` is not a `ContractListSerializer` field and the
+        # dashboard reads it, so keep producing it - with this endpoint's own
+        # historical formula (full name, else the *whole* email, else
+        # 'Unknown'), which differs from `owner_name`'s (full name, else the
+        # email local-part, else ''). Both now come from columns the query
+        # above already returned, so neither costs a round trip.
+        for contract, row in zip(contracts, rows):
+            first = (getattr(contract, '_owner_first_name', None) or '').strip()
+            last = (getattr(contract, '_owner_last_name', None) or '').strip()
+            email = (getattr(contract, '_owner_email', None) or '').strip()
+            row['created_by_name'] = f"{first} {last}".strip() or email or 'Unknown'
+
+        return Response(rows)
     
     @action(detail=False, methods=['post'], url_path='generate')
     def generate(self, request):
