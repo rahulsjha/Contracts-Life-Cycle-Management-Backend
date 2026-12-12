@@ -2,7 +2,7 @@
 
 # CLM Backend
 
-[![CI](https://github.com/vk93102/Contracts-Life-Cycle-Management-Backend/actions/workflows/ci.yml/badge.svg)](https://github.com/vk93102/Contracts-Life-Cycle-Management-Backend/actions/workflows/ci.yml)
+[![CI](https://github.com/rahulsjha/Contracts-Life-Cycle-Management-Backend/actions/workflows/ci.yml/badge.svg)](https://github.com/rahulsjha/Contracts-Life-Cycle-Management-Backend/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/Python-3.11-blue?logo=python&logoColor=white)](https://python.org)
 [![Django](https://img.shields.io/badge/Django-5.0-green?logo=django&logoColor=white)](https://djangoproject.com)
 [![DRF](https://img.shields.io/badge/DRF-3.14-red?logo=django&logoColor=white)](https://www.django-rest-framework.org)
@@ -28,8 +28,8 @@
 
 | Repo | Description | Stack |
 |------|-------------|-------|
-| **[Backend (this repo)](https://github.com/vk93102/Contracts-Life-Cycle-Management-Backend)** | REST API, AI, async tasks, multi-tenancy | Python / Django |
-| **[Frontend](https://github.com/vk93102/Contracts-Life-Cycle-Management-Frontend)** | Contract editor, PDF viewer, approval UI | Next.js 16 / React 19 |
+| **[Backend (this repo)](https://github.com/rahulsjha/Contracts-Life-Cycle-Management-Backend)** | REST API, AI, async tasks, multi-tenancy | Python / Django |
+| **[Frontend](https://github.com/rahulsjha/Contracts-Life-Cycle-Management-Frontend)** | Contract editor, PDF viewer, approval UI | Next.js 16 / React 19 |
 
 ### 🎬 Resources
 · [📖 **API Reference**](docs/BACKEND_API_DOCUMENTATION.md) · [🔬 **Feature Index**](docs/FEATURES_INDEX.md) · [🐳 **Docker Setup**](#docker-local-development)
@@ -503,7 +503,7 @@ Semantic Search: POST /api/search/semantic/
 Zero manual dependencies. Starts Postgres (with pgvector), Redis, Django, and Celery in one command.
 
 ```bash
-git clone https://github.com/vk93102/Contracts-Life-Cycle-Management-Backend.git
+git clone https://github.com/rahulsjha/Contracts-Life-Cycle-Management-Backend.git
 cd Contracts-Life-Cycle-Management-Backend
 
 cp .env.local.example .env.local
@@ -522,7 +522,7 @@ Open:
 ### Option B — Manual setup
 
 ```bash
-git clone https://github.com/vk93102/Contracts-Life-Cycle-Management-Backend.git
+git clone https://github.com/rahulsjha/Contracts-Life-Cycle-Management-Backend.git
 cd Contracts-Life-Cycle-Management-Backend
 
 python3.11 -m venv .venv
@@ -1488,7 +1488,7 @@ railway run python manage.py migrate
 ### Deploy with Docker on VPS / EC2
 
 ```bash
-git clone https://github.com/vk93102/Contracts-Life-Cycle-Management-Backend.git
+git clone https://github.com/rahulsjha/Contracts-Life-Cycle-Management-Backend.git
 cd Contracts-Life-Cycle-Management-Backend
 cp .env.local.example .env.production
 # Fill .env.production with production values
@@ -1626,6 +1626,6 @@ PRs require CI Quality Gate (all 5 jobs) + one reviewer approval.
 
 **CLM Backend** · Django 5 · DRF 3.14 · pgvector · VoyageAI · Celery · OpenTelemetry · Cloudflare R2
 
-[📹 Demo](https://www.loom.com/share/694dee3f381545b2a17f2dc1831c5bd0) · [🖥 Frontend](https://verdant-douhua-1148be.netlify.app) · [📖 API Docs](docs/BACKEND_API_DOCUMENTATION.md) · [🐛 Issues](https://github.com/vk93102/Contracts-Life-Cycle-Management-Backend/issues)
+[📹 Demo](https://www.loom.com/share/694dee3f381545b2a17f2dc1831c5bd0) · [🖥 Frontend](https://verdant-douhua-1148be.netlify.app) · [📖 API Docs](docs/BACKEND_API_DOCUMENTATION.md) · [🐛 Issues](https://github.com/rahulsjha/Contracts-Life-Cycle-Management-Backend/issues)
 
 </div>
